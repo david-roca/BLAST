@@ -1,0 +1,24 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Environments
+.env
+.venv
+env/
+venv/
+ENV/
+
+# IDE and Editor files
+.vscode/
+.idea/
+.spyproject/
+*.swp
+
+# OS generated files
+.DS_Store
+Thumbs.db
+
+# Ignore local test scripts that aren't formal examples
+local_test_*.py

@@ -1,0 +1,15 @@
+README.md
+setup.py
+blast.egg-info/PKG-INFO
+blast.egg-info/SOURCES.txt
+blast.egg-info/dependency_links.txt
+blast.egg-info/top_level.txt
+fem/__init__.py
+fem/assembly.py
+fem/bcs.py
+fem/dofs.py
+fem/elements.py
+fem/mesh.py
+fem/physics.py
+fem/post.py
+fem/solver.py
