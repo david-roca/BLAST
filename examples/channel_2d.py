@@ -1,51 +1,50 @@
+# %%
 import numpy as np
 import scipy as sp
 import matplotlib.pyplot as plt
 import scipy.io as sio
 
-from fem.mesh import MeshConfig, CompliantWall, generate_mesh
-from fem.post import plot_mesh_2d
-from fem.dofs import DofHandler
+from fem.physics import FluidProperties
+from fem.mesh import FluidConfig, generate_fluid_mesh
+from fem.dofs import FluidDofHandler
 from fem.elements import ElementQ9
 from fem.assembly import FluidMatrices
-from fem.physics import FluidProperties
-from fem.bcs import BoundaryConditions
+from fem.bcs import FluidBoundaryConditions
 from fem.solver import StabilitySolver
+from fem.post import plot_mesh_2d
 
-# Close all plots
-plt.close("all")
-
-# Problem data
-Re = 7500
-rho_f = 1000
-mu_f = 0.001
+# Fluid data
 height = 2.0 * 4.2e-4
 width = np.pi * height
-width_solid = 0.25 * width
+fprop = FluidProperties(
+    Re=7500, 
+    L_ref=0.5 * height, 
+    rho=1000, 
+    mu=0.001, 
+    base_flow="poiseuille" # Set to "blasius" for Blasius boundary layer, "poiseuille" for channel flow
+)
 
-# 2D mesh
-config2 = MeshConfig(
+# Get Fluid mesh configuration
+fconfig = FluidConfig(
     width = width,
     height = height,
-    nx = 16,
     ny = 64,
-    spacing = "uniform",
-    # growth_rate = ([1.05, 1.05], [1, 1], [0, 0.2], [32, 32]), # Good for 'Blasius' if height = 10 * L_ref (L_ref = delta)
+    spacing = "geometric",
     growth_rate = (1.05, 0),
-    boundaries = {
-        "top":    "wall", # Rigid wall
-        "bottom": "wall" #CompliantWall(start=-0.5 * width_solid, end=0.5 * width_solid, n_nodes=17) # Compliant section
+    boundaries = { 
+        "top":      "wall",   # Rigid wall
+        "bottom":   "wall",   # Rigid wall
     }
 )
-fmesh2 = generate_mesh(config2)
-plot_mesh_2d(fmesh2, show_nodes=True)
 
-# Fluid properties
-# fprop = FluidProperties(Re=Re, L_ref=0.1 * height, rho=rho_f, mu=mu_f, base_flow="blasius") # For Blasius, we must set the domain height to be 10 * L_ref (boundary layer height)
-fprop = FluidProperties(Re=Re, L_ref=0.5 * height, rho=rho_f, mu=mu_f, base_flow="poiseuille")
+# Generate meshes
+fmesh = generate_fluid_mesh(fconfig)
+
+# Plot mesh
+plot_mesh_2d(fmesh.coords / height, fmesh.elements, show_nodes=False)
 
 # Plot base flow velocity profile
-y_data = fmesh2.y_coords
+y_data = fmesh.y_coords
 V_data, dV_dy_data = fprop.get_base_flow(y_data)
 fig, ax = plt.subplots(figsize=(10, 6))
 ax.plot(V_data / fprop.V_ref, y_data / fprop.L_ref, label="V")
@@ -56,25 +55,21 @@ ax.set_ylabel('Y')
 ax.set_title('Base flow velocity profile')
 
 # DOF Handler
-fdof = DofHandler(mesh=fmesh2, n_dim=2)
+fdofs = FluidDofHandler(mesh=fmesh)
 
-# Choose element type
-n_gauss = 9
-felem = ElementQ9(n_gauss)
+# Get elements
+felem = ElementQ9(n_gauss=9)
 
 # Compute fluid matrices
-fmat = FluidMatrices(element=felem, dofs=fdof, properties=fprop)
-
-# Assembly fluid matrices
-fmat.assemble()
+fmat = FluidMatrices(element=felem, dofs=fdofs, properties=fprop).assemble()
 
 # Boundary conditions
-fbcs = BoundaryConditions(fdof)
+fbcs = FluidBoundaryConditions(dofs=fdofs)
 
-# Solve problem
-fslv = StabilitySolver(fdof, fprop)
+# Solve system
+fslv = StabilitySolver(fdofs, fprop)
 w_input = 0.25 * fprop.V_ref / fprop.L_ref
-k_sp, vec_sp, f_sp = fslv.solve_spatial(fmat, fbcs, w_input, target_k=(1.0/fprop.L_ref))
+k_sp, vec_sp, f_sp = fslv.solve_spatial(w_input, fbcs, fmat, target_k=(1.0/fprop.L_ref))
 print(k_sp * fprop.L_ref)
 
 # Show plots

@@ -1,275 +1,35 @@
-import numpy as np
 from dataclasses import dataclass, field
-from typing import Optional, Tuple, Union, Dict
+import numpy as np
 
-# Compliant wall object
-@dataclass
-class CompliantWall:
-    # User can provide either number of nodes (assumed evenly spaced) OR specific nodal coordinates
-    x_coords: np.ndarray = None    
-    start: float = None 
-    end: float = None
-    n_nodes: int = None
-    def __post_init__(self):
-        if self.x_coords is not None: # If user gives an array with coordinates, use it to define boundaries
-            self.x_coords = np.sort(np.atleast_1d(self.x_coords))
-            self.n_nodes = len(self.x_coords)
-            self.start = self.x_coords[0]
-            self.end = self.x_coords[-1]                
-        elif self.start is not None and self.end is not None: # If user provides start/end instead
-            if np.isclose(self.start, self.end): # 1D case
-                self.n_nodes = 1 # Assumed 1d case
-            else:
-                if self.n_nodes is None:
-                    self.n_nodes = 3 # Default number of nodes if not specified
-            self.x_coords = np.linspace(self.start, self.end, self.n_nodes)
-        else: # Validation inputs
-            raise ValueError("CompliantWall must have start/end or x_coords")
-        if self.n_nodes != 1 and (self.n_nodes <= 3 or self.n_nodes % 2 == 0): # Check that number of nodes is valid
-            raise ValueError(f"{self.n_nodes} is an invalid number of CompliantWall nodes. It must be an odd number >= 3.")
+#=============================================================================
+# Function to add mid element nodes for quadratic elements
+#=============================================================================
+def _add_mid_nodes(coords: np.ndarray) -> np.ndarray:
+    """Given an array of nodal coordinates, add mid-element nodes for quadratic elements. For example, if the input is [0, 1], the output will be [0, 0.5, 1]. If the input is [0, 0.5, 1], the output will be [0, 0.25, 0.5, 0.75, 1]. This function assumes that the input coordinates are sorted and represent the nodes of linear elements."""
+    mid_coords = 0.5 * (coords[1:] + coords[:-1])
+    return np.sort(np.concatenate((coords, mid_coords))) 
 
-# Boundary object 
-@dataclass
-class Boundary:
-    kind: str # "fluid" or "wall"
-    interface: Optional[CompliantWall] = None
-    @property
-    def is_compliant(self) -> bool:
-        return self.kind == "wall" and self.interface is not None
-   
-# Define boundary input types
-BoundaryInputType = Union[str, Tuple[float, float], Tuple[float, float, float], np.ndarray, CompliantWall]
+#=============================================================================
+# Function to get nodal coordinates in a solid domain direction
+#=============================================================================
+def _get_x_coords(lengths: np.ndarray, n: np.ndarray, n_cells: int = 1, x0: float = 0.0, quadratic: bool = False) -> np.ndarray:
+    """Generate nodal coordinates in any direction for a partitioned solid domain, given the lengths of each partition in a unit cell, the number of elements in each partition, the number of unit cells, and whether quadratic elements are used. The function first generates the coordinates for linear elements and then adds mid-element nodes if quadratic elements are specified."""
+    # Total number of elements 
+    n_elem = np.sum(n) * n_cells
+    # Generate coordinates array
+    coords = np.zeros(n_elem + 1, dtype=float)
+    coords[1:] = np.cumsum(np.tile(np.repeat(lengths / n, n), n_cells))
+    coords += x0
+    # Add mid-element nodes if quadratic elements are used
+    if quadratic:
+        coords = _add_mid_nodes(coords)
+    return coords
 
-# Mesh configuration inputs (provided by user)
-@dataclass
-class MeshConfig:
-    # Domain dimensions
-    width: float = None
-    height: float = 1.0
-    span: float = 1.0
-    # Number of elements
-    nx: int = None
-    ny: int = 64
-    nz: int = None
-    # Spacing options: "uniform", "geometric"
-    spacing: str = "uniform"
-    growth_rate: float = (1.0, 0)
-    # Boundary types
-    boundaries: Dict[str, BoundaryInputType] = field(default_factory=dict)
-
-# Mesh objects
-@dataclass
-class Mesh1D:
-    # Core data
-    coords: np.ndarray        # Shape (N_nodes, 1) - Nodal coordinates
-    elements: np.ndarray      # Shape (N_elems, 3) - L3 connectivity matrix
-    # Boundary sets ("bottom", "top", "bottom_fsi", "bottom_wall", "top_fsi", "top_wall")
-    nodes_: Dict[str, np.ndarray] = field(default_factory=dict)     # Nodes contained in each boundary set
-    def __post_init__(self):
-        print(f"Successfully generated 1D mesh: {len(self.coords)} nodes and {len(self.elements)} elements.")
-    # Dynamic counts
-    @property
-    def n_nodes(self) -> int:           # Number of nodes in the fluid domain
-        return len(self.coords)
-    @property
-    def n_elements(self) -> int:        # Number of elements in the fluid domain
-        return len(self.elements)
-    # Corner nodes element connectivities
-    @property
-    def base_elements(self) -> np.ndarray:
-        return self.elements[:, :2]
-    # Velocity nodes
-    @property
-    def v_nodes(self) -> np.ndarray:
-        return np.arange(self.n_nodes) 
-    # Pressure nodes
-    @property
-    def p_nodes(self) -> np.ndarray:
-        return np.unique(self.base_elements)
-    # Boundary and interior nodes
-    @property
-    def bnd_nodes(self) -> np.ndarray:
-        return np.unique(np.concatenate((self.nodes_["bottom"], self.nodes_["top"])))
-    @property
-    def int_nodes(self) -> np.ndarray:
-        return np.setdiff1d(np.arange(self.n_nodes), self.bnd_nodes)
-    # X and Y coordinates
-    @property
-    def x_coords(self) -> np.ndarray:
-        return np.zeros_like(self.coords[:, 0])
-    @property
-    def y_coords(self) -> np.ndarray:
-        return np.unique(self.coords[:, 0])
-    # Dedicated methods for sets
-    def v_nodes_(self, node_set: str) -> np.ndarray:
-        if node_set in self.nodes_:
-            return np.intersect1d(self.nodes_[node_set], self.v_nodes)
-        elif node_set == "bnd":
-            return np.intersect1d(self.bnd_nodes, self.v_nodes)
-        elif node_set == "int":
-            return np.intersect1d(self.int_nodes, self.v_nodes)
-        elif node_set == "all":
-            return self.v_nodes
-        else:
-            raise KeyError(f"Node set '{node_set}' does not exist.")
-    def p_nodes_(self, node_set: str) -> np.ndarray:
-        if node_set in self.nodes_:
-            return np.intersect1d(self.nodes_[node_set], self.p_nodes)
-        elif node_set == "bnd":
-            return np.intersect1d(self.bnd_nodes, self.p_nodes)
-        elif node_set == "int":
-            return np.intersect1d(self.int_nodes, self.p_nodes)
-        elif node_set == "all":
-            return self.p_nodes
-        else:
-            raise KeyError(f"Node set '{node_set}' does not exist.")
-        
-@dataclass
-class Mesh2D:
-    # Core data
-    coords: np.ndarray        # Shape (N_nodes, 2) - Nodal coordinates
-    elements: np.ndarray      # Shape (N_elems, 9) - Q9 connectivity matrix
-    bnd_elements: np.ndarray  # Shape (N_bnd_elems, 3) - L3 connectivity matrix
-    # Boundary sets ("left", "right", "bottom", "top", "bottom_fsi", "bottom_wall", "top_fsi", "top_wall")
-    nodes_: Dict[str, np.ndarray] = field(default_factory=dict)     # Nodes contained in each boundary set
-    elements_: Dict[str, np.ndarray] = field(default_factory=dict)  # Boundary elements contained in each set
-    def __post_init__(self):
-        print(f"Successfully generated 2D mesh: {len(self.coords)} nodes and {len(self.elements)} elements.")
-    # Dynamic counts
-    @property
-    def n_nodes(self) -> int:           # Number of nodes in the fluid domain
-        return len(self.coords)
-    @property
-    def n_elements(self) -> int:        # Number of elements in the fluid domain
-        return len(self.elements)
-    @property
-    def n_bnd_elements(self) -> int:    # Number of boundary elements
-        return len(self.bnd_elements)
-    # Corner nodes element connectivities
-    @property
-    def base_elements(self) -> np.ndarray:
-        return self.elements[:, :4]
-    # Velocity nodes
-    @property
-    def v_nodes(self) -> np.ndarray:    # All nodes contain velocity variables
-        return np.arange(self.n_nodes)
-    # Pressure nodes
-    @property
-    def p_nodes(self) -> np.ndarray:    # Only element corner nodes contain pressure variables
-        return np.unique(self.base_elements)
-    # Boundary and interior nodes
-    @property
-    def bnd_nodes(self) -> np.ndarray:
-        return np.unique(np.concatenate((self.nodes_["bottom"], self.nodes_["top"], self.nodes_["left"], self.nodes_["right"])))
-    @property
-    def int_nodes(self) -> np.ndarray:
-        return np.setdiff1d(np.arange(self.n_nodes), self.bnd_nodes)
-    # X and Y coordinates
-    @property
-    def x_coords(self) -> np.ndarray:
-        return np.unique(self.coords[:, 0])
-    @property
-    def y_coords(self) -> np.ndarray:
-        return np.unique(self.coords[:, 1])
-    # Dedicated methods for sets
-    def bnd_elements_(self, element_set: str) -> np.ndarray:
-        if element_set in self.elements_:
-            return self.bnd_elements[self.elements_[element_set], :]
-        raise KeyError(f"Element set '{element_set}' does not exist.")
-    def v_nodes_(self, node_set: str) -> np.ndarray:
-        if node_set in self.nodes_:
-            return np.intersect1d(self.nodes_[node_set], self.v_nodes)
-        elif node_set == "bnd":
-            return np.intersect1d(self.bnd_nodes, self.v_nodes)
-        elif node_set == "int":
-            return np.intersect1d(self.int_nodes, self.v_nodes)
-        elif node_set == "all":
-            return self.v_nodes
-        else:
-            raise KeyError(f"Node set '{node_set}' does not exist.")
-    def p_nodes_(self, node_set: str) -> np.ndarray:
-        if node_set in self.nodes_:
-            return np.intersect1d(self.nodes_[node_set], self.p_nodes)
-        elif node_set == "bnd":
-            return np.intersect1d(self.bnd_nodes, self.p_nodes)
-        elif node_set == "int":
-            return np.intersect1d(self.int_nodes, self.p_nodes)
-        elif node_set == "all":
-            return self.p_nodes
-        else:
-            raise KeyError(f"Node set '{node_set}' does not exist.")
-           
-# Adjust boundary type setting based on user input
-def _parse_boundary(setting: Dict) -> Dict[str, Boundary]:
-    """
-    Converts user shorthand into internal objects.
-    """
-    parsed = {}
-    for edge, val in setting.items():
-        if val == "fluid":
-            parsed[edge] = Boundary(kind="fluid")
-        elif val == "wall":
-            parsed[edge] = Boundary(kind="wall")
-        elif isinstance(val, tuple):
-            if len(val) == 2:
-                parsed[edge] = Boundary(kind="wall", interface=CompliantWall(start=val[0], end=val[1]))
-            else:
-                parsed[edge] = Boundary(kind="wall", interface=CompliantWall(start=val[0], end=val[1], n_nodes=val[2]))
-        elif isinstance(val, (np.ndarray, list, float, int)):
-            parsed[edge] = Boundary(kind="wall", interface=CompliantWall(x_coords=val)) 
-        elif isinstance(val, CompliantWall):
-            parsed[edge] = Boundary(kind="wall", interface=val)    
-        else:
-            raise ValueError(f"Unknown boundary kind for {edge}: {val}.")
-    return parsed
-
-# Function to generate the horizontal coordinates
-def generate_x_coords(L: float, n_wall: int = None, x_solid: np.ndarray = None) -> np.ndarray:
-    """
-    Generates node coordinates from -L/2 to L/2, including quadratic mid-nodes.
-    """
-    tol = 1e-10 # Zero tolerance
-    if x_solid is not None: # Compliant wall interface nodes are given
-         # Rigid wall size
-        L_wall_lft = x_solid[0] - (-0.5 * L)
-        L_wall_rgt = 0.5 * L - x_solid[-1]
-        L_wall = L_wall_lft + L_wall_rgt
-        # Rigid wall on the left side
-        if L_wall_lft / L > tol: # A portion of rigid wall exists on the left of the compliant wall section
-            if n_wall is not None:  # If a number of elements for the rigid wall is provided
-                n_wall_lft = max(round(n_wall * L_wall_lft / L_wall) , 1)
-            else: # Otherwise, use the first element size in the compliant section as reference
-                n_wall_lft = max(round(L_wall_lft / (x_solid[1] - x_solid[0])), 1)
-            x_coords_lft = np.linspace(-0.5 * L, x_solid[0] - 0.5 * (L_wall_lft / n_wall_lft), 2 * n_wall_lft)
-        elif L_wall_lft / L > -tol: # Compliant wall section starts on the left boundary
-            x_coords_lft = np.array([])
-            x_solid[0] = -0.5 * L
-        else:
-            raise ValueError("The provided solid interface nodes extend beyond the domain limits from the left side.")
-        # Rigid wall on the right side
-        if L_wall_rgt / L > tol: # A portion of rigid wall exists on the right of the compliant wall section
-            if n_wall is not None: # If a number of elements for the rigid wall is provided
-                n_wall_rgt = max(round(n_wall * L_wall_rgt / L_wall) , 1)
-            else: # Otherwise, use the last element size in the compliant section as reference
-                n_wall_rgt = max(round(L_wall_rgt / (x_solid[-1] - x_solid[-2])), 1)
-            x_coords_rgt = np.linspace(x_solid[-1] + 0.5 * (L_wall_rgt / n_wall_rgt), 0.5 * L, 2 * n_wall_rgt)
-        elif L_wall_rgt / L > -tol: # Compliant wall section ends on the right boundary
-            x_coords_rgt = np.array([])
-            x_solid[-1] = 0.5 * L
-        else:
-            raise ValueError("The provided solid interface nodes extend beyond the domain limits from the right.")
-        # Concatenate x-coordinates
-        return np.concatenate((x_coords_lft, x_solid, x_coords_rgt))
-    else: # No compliant section
-        if n_wall is None:
-            n_wall = 16 # Default value            
-        return np.linspace(-0.5 * L, 0.5 * L, 2 * n_wall + 1)
-
+#==============================================================================    
 # Function to generate the vertical coordinates
-def generate_y_coords(h: float, n: int, spacing: str = "uniform", growth_rate: Union[Tuple[float, int], Tuple[np.ndarray, np.ndarray, np.ndarray]] = (1.05, 1)) -> np.ndarray:
-    """
-    Generates node coordinates from 0 to h, including quadratic mid-nodes.
-    """
+#==============================================================================    
+def _get_y_coords(h: float, n: int, spacing: str = "uniform", growth_rate: tuple[float, int] | tuple[np.ndarray, np.ndarray, np.ndarray] = (1.0, 1)) -> np.ndarray:
+    """Generate vertical coordinates for a fluid mesh based on the specified spacing and growth rate. The 'spacing' parameter can be 'uniform' for equally spaced nodes or 'geometric' for geometrically spaced nodes. The 'growth_rate' parameter defines the growth rate and direction for geometric spacing, which can be uniform across the height or variable across multiple sections. The function returns an array of nodal coordinates in the vertical direction."""
     if spacing == "uniform":
         # Uniform spacing
         y_coords = np.linspace(0, h, n + 1)
@@ -334,156 +94,559 @@ def generate_y_coords(h: float, n: int, spacing: str = "uniform", growth_rate: U
             y_coords = h * s / s[-1]
     else:
         raise ValueError(f"Unknown spacing mode: {spacing}.")
-    # Add mid-element nodes to accommodate quadratic elements
-    ye_coords = 0.5 * (y_coords[1:] + y_coords[:-1])
-    return np.sort(np.concatenate((y_coords, ye_coords)))
-    
-# Function to generate 1d mesh
-def generate_mesh_1d(cfg: MeshConfig) -> Mesh1D:
-    """
-    Generates 1D mesh based on MeshConfig data.
-    """
-    # Parse user input data
-    parsed_boundaries = _parse_boundary(cfg.boundaries)
-    # Generate y coordinates array
-    y_coords = generate_y_coords(cfg.height, cfg.ny, cfg.spacing, cfg.growth_rate)
-    coords = y_coords[:, None]
-    # Build element connectivities
-    nnod_y = len(y_coords)
-    ny = (nnod_y - 1) // 2
-    ielem = np.arange(ny)
-    ielem_1 = 2 * ielem
-    ielem_2 = 2 * ielem + 2
-    ielem_3 = ielem_1 + 1
-    elem = np.array([ielem_1, ielem_2, ielem_3], dtype=int).T
-    # Determine compliant boundary nodes
-    ibtm = np.array([0])
-    itop = np.array([nnod_y - 1])
-    if parsed_boundaries["bottom"].is_compliant:
-        ibtm_fsi = np.array([0])
-        ibtm_wall = np.array([], dtype=int)
-    elif parsed_boundaries["bottom"].kind == "wall":
-        ibtm_fsi = np.array([], dtype=int)
-        ibtm_wall = np.array([0])
-    else:
-        ibtm_fsi = np.array([], dtype=int)
-        ibtm_wall = np.array([], dtype=int)
-    if parsed_boundaries["top"].is_compliant:
-        itop_fsi = np.array([nnod_y - 1])
-        itop_wall = np.array([], dtype=int)
-    elif parsed_boundaries["bottom"].kind == "wall":
-        itop_fsi = np.array([], dtype=int)
-        itop_wall = np.array([nnod_y - 1])
-    else:
-        itop_fsi = np.array([], dtype=int)
-        itop_wall = np.array([], dtype=int)
-    # Define nodal and element sets
-    nodes_ = {
-        "bottom_wall":  np.sort(ibtm_wall),
-        "bottom_fsi":   np.sort(ibtm_fsi),
-        "bottom":       np.sort(ibtm),
-        "top_wall":     np.sort(itop_wall),
-        "top_fsi":      np.sort(itop_fsi),
-        "top":          np.sort(itop),
-    }
-    return Mesh1D(coords=coords, elements=elem, nodes_=nodes_)
+    return _add_mid_nodes(y_coords)
 
-# Function to generate 2d mesh
-def generate_mesh_2d(cfg: MeshConfig) -> Mesh2D:
-    """
-    Generates 2D mesh based on MeshConfig data.
-    """
-    # Parse user input data
-    parsed_boundaries = _parse_boundary(cfg.boundaries)
-    # Find all boundaries that have a compliant interface
-    compliant_boundary = [bnd.interface for bnd in parsed_boundaries.values() if bnd.is_compliant]
-    # Generate x coordinates array
-    if len(compliant_boundary) > 0:
-        # Check that both compliant ranges are the same (for bottom and top walls)
-        if len(compliant_boundary) == 2 and (np.isclose(compliant_boundary[0].start / cfg.width, compliant_boundary[1].start  / cfg.width) or np.isclose(compliant_boundary[0].end / cfg.width, compliant_boundary[1].end / cfg.width)):
-            raise ValueError("Two distinct compliant boundaries are not admissible.")
-        else:
-            if cfg.nx is not None:
-                if cfg.nx > (compliant_boundary[0].n_nodes - 1) / 2:
-                    n_wall = cfg.nx - (compliant_boundary[0].n_nodes - 1) / 2
-                else:
-                    raise ValueError(f"The number of streamwise elements specified: {cfg.nx} is smaller than the computed number of elements in the compliant interface: {(compliant_boundary[0].n_nodes - 1) / 2}.")
-                x_coords = generate_x_coords(L=cfg.width, n_wall=n_wall, x_solid=compliant_boundary[0].x_coords)
+#==============================================================================
+# Function to generate grid
+#==============================================================================
+def _generate_grid(x_coords: np.ndarray, y_coords: np.ndarray) -> np.ndarray:
+    """Generate a grid of nodal coordinates given the x and y coordinates. The output is an array of shape (n_nodes, 2) where each row corresponds to the (x, y) coordinates of a node in the mesh."""
+    return np.array([np.tile(x_coords, len(y_coords)), np.repeat(y_coords, len(x_coords))]).T
+
+#==============================================================================
+# Function to get line elements connectivities
+#==============================================================================
+def _get_element_connectivities_L(ny: int, quadratic: bool = False) -> tuple[np.ndarray, np.ndarray]:
+    """Generate element connectivities for line elements. If 'quadratic' is True, mid-element nodes are added for quadratic elements. The function returns an array of element connectivities and an array of boundary element connectivities for the top and bottom boundaries."""
+    if quadratic:
+        # L3 element connectivities
+        nnod_y = 2 * ny + 1
+        ielem = np.arange(ny)
+        ielem_1 = 2 * ielem
+        ielem_2 = 2 * ielem + 2
+        ielem_3 = ielem_1 + 1
+        elem = np.array([ielem_1, ielem_2, ielem_3], dtype=int).T
+    else:
+        # L2 element connectivities
+        nnod_y = ny + 1
+        ielem = np.arange(ny)
+        ielem_1 = ielem
+        ielem_2 = ielem + 1
+        elem = np.array([ielem_1, ielem_2], dtype=int).T
+    bnd_elem = np.array([[0],[nnod_y - 1]], dtype=int)
+    return elem, bnd_elem
+
+#==============================================================================
+# Function to get element quadrilateral elements connectivities
+#==============================================================================
+def _get_element_connectivities_Q(nx: int, ny: int, quadratic: bool = False) -> tuple[np.ndarray, np.ndarray]:
+    """Generate element connectivities for quadrilateral elements in a structured grid. If 'quadratic' is True, mid-element nodes are added for quadratic elements. The function returns an array of element connectivities and an array of boundary element connectivities for the top, bottom, left, and right boundaries."""
+    if quadratic:
+        # Q9 element connectivities
+        ielem = np.tile(np.arange(nx), ny)
+        jelem = np.repeat(np.arange(ny), nx)
+        nnod_x = 2 * nx + 1
+        nnod_y = 2 * ny + 1
+        ielem_1 = nnod_x * (2 * jelem) + 2 * ielem
+        ielem_2 = nnod_x * (2 * jelem) + 2 * ielem + 2
+        ielem_3 = nnod_x * (2 * jelem + 2) + 2 * ielem + 2
+        ielem_4 = nnod_x * (2 * jelem + 2) + 2 * ielem
+        ielem_5 = ielem_1 + 1
+        ielem_6 = ielem_2 + nnod_x
+        ielem_7 = ielem_3 - 1
+        ielem_8 = ielem_4 - nnod_x
+        ielem_9 = ielem_8 + 1
+        elem = np.array([ielem_1, ielem_2, ielem_3, ielem_4, ielem_5, ielem_6, ielem_7, ielem_8, ielem_9], dtype=int).T
+        ibtm = np.arange(nnod_x)
+        itop = nnod_x * (nnod_y - 1) + ibtm[::-1]
+        irgt = np.arange(nnod_x - 1, nnod_x * nnod_y, nnod_x)
+        ilft = irgt[::-1] - (nnod_x - 1)
+        bnd_elem = np.array([ibtm[:-1:2], ibtm[2::2], ibtm[1::2]], dtype=int).T
+        bnd_elem = np.concatenate((bnd_elem, np.array([irgt[:-1:2], irgt[2::2], irgt[1::2]], dtype=int).T))
+        bnd_elem = np.concatenate((bnd_elem, np.array([itop[:-1:2], itop[2::2], itop[1::2]], dtype=int).T))
+        bnd_elem = np.concatenate((bnd_elem, np.array([ilft[:-1:2], ilft[2::2], ilft[1::2]], dtype=int).T))
+    else:
+        # Q4 Linear element connectivities
+        ielem = np.tile(np.arange(nx), ny)
+        jelem = np.repeat(np.arange(ny), nx)
+        nnod_x = nx + 1
+        nnod_y = ny + 1
+        ielem_1 = nnod_x * jelem + ielem
+        ielem_2 = nnod_x * jelem + ielem + 1
+        ielem_3 = nnod_x * (jelem + 1) + ielem + 1
+        ielem_4 = nnod_x * (jelem + 1) + ielem
+        elem = np.array([ielem_1, ielem_2, ielem_3, ielem_4], dtype=int).T
+        ibtm = np.arange(nnod_x)
+        itop = nnod_x * (nnod_y - 1) + ibtm[::-1]
+        irgt = np.arange(nnod_x - 1, nnod_x * nnod_y, nnod_x)
+        ilft = irgt[::-1] - (nnod_x - 1)
+        bnd_elem = np.array([ibtm[:-1], ibtm[1:]], dtype=int).T
+        bnd_elem = np.concatenate((bnd_elem, np.array([irgt[:-1], irgt[1:]], dtype=int).T))
+        bnd_elem = np.concatenate((bnd_elem, np.array([itop[:-1], itop[1:]], dtype=int).T))
+        bnd_elem = np.concatenate((bnd_elem, np.array([ilft[:-1], ilft[1:]], dtype=int).T))
+    return elem, bnd_elem
+
+#==============================================================================
+# Function to get node sets
+#==============================================================================
+def _get_node_sets(coords: np.ndarray, tol: float = 1.0e-10) -> dict[str, np.ndarray]:
+    """Given an array of nodal coordinates, identify the nodes that belong to the left, right, bottom, and top boundaries based on their coordinates. The function returns a dictionary with keys 'left', 'right', 'bottom', and 'top' and values as arrays of node indices corresponding to each boundary. The 'tol' parameter is used to determine if a node is close enough to the boundary coordinate to be considered part of that boundary."""
+    sets = {}
+    if coords.shape[1] == 1:
+        y_coords = coords[:, 0]
+    elif coords.shape[1] == 2:
+        x_coords = coords[:, 0]
+        y_coords = coords[:, 1]
+        # Nodes at the left boundary
+        sets["left"] = np.sort(np.where(np.isclose(x_coords, x_coords.min(), atol=tol))[0])
+        # Nodes at the right boundary
+        sets["right"] = np.sort(np.where(np.isclose(x_coords, x_coords.max(), atol=tol))[0])
+    # Nodes at the bottom boundary
+    sets["bottom"] = np.sort(np.where(np.isclose(y_coords, y_coords.min(), atol=tol))[0])
+    # Nodes at the top boundary
+    sets["top"] = np.sort(np.where(np.isclose(y_coords, y_coords.max(), atol=tol))[0])
+    return sets
+
+#==============================================================================
+# Function to get element sets based on material indices
+#==============================================================================
+def _get_element_sets(ny: int | np.ndarray, nx: np.ndarray = None, n_cell_y: int = 1, n_cell_x: int = None, cell_materials: np.ndarray = None) -> dict[int, np.ndarray]:
+    """Generate element sets based on material indices."""
+    sets = {}
+    ny = np.atleast_1d(ny).astype(int)
+    if nx is not None: # 2D case
+        if cell_materials is None:
+            cell_materials = np.zeros((len(ny), len(nx)), dtype=int)
+        if n_cell_x is None:
+            n_cell_x = 1
+        materials = np.tile(np.repeat(cell_materials, nx, axis=1), (1, n_cell_x))
+    else: # 1D case
+        if cell_materials is None:
+            cell_materials = np.zeros(len(ny), dtype=int)
+        materials = cell_materials
+    materials = np.tile(np.repeat(materials, ny, axis=0), (n_cell_y, 1)).flatten()
+    for mat in np.unique(materials).tolist():
+        sets[mat] = np.sort(np.where(materials == mat)[0])
+    return sets
+
+#==============================================================================
+# Fluid-solid interface class
+#==============================================================================
+@dataclass
+class FluidSolidInterface:
+    """Class to represent the fluid-solid interface in a coupled FSI problem. The interface is defined by the x coordinates of the nodes along the interface, which can be generated based on the solid mesh configuration or provided directly by the user. The class also includes validation to ensure that the number of nodes is appropriate for the type of elements used in the solid mesh."""
+    x_coords: np.ndarray = None
+    start: float = None
+    end: float = None
+    n_nodes: int = None
+
+    def __post_init__(self):
+        # If user provides start/end
+        if self.start is not None and self.end is not None: 
+            if np.isclose(self.start, self.end): # Assumed 1D case
+                self.n_nodes = 1 
             else:
-                np.isclose
-                x_coords = generate_x_coords(L=cfg.width, x_solid=compliant_boundary[0].x_coords)
-    else:
-        x_coords = generate_x_coords(L=cfg.width, n_wall=cfg.nx)
-    # Generate y coordinates array
-    y_coords = generate_y_coords(cfg.height, cfg.ny, cfg.spacing, cfg.growth_rate)
-    # Build grid coordinates
-    coords = np.array([np.tile(x_coords, len(y_coords)), np.repeat(y_coords, len(x_coords))]).T
-    # Build element connectivities
-    nnod_x = len(x_coords)
-    nx = (nnod_x - 1) // 2
-    nnod_y = len(y_coords)
-    ny = (nnod_y - 1) // 2
-    ielem = np.tile(np.arange(nx), ny)
-    jelem = np.repeat(np.arange(ny), nx)
-    ielem_1 = nnod_x * (2 * jelem) + 2 * ielem
-    ielem_2 = nnod_x * (2 * jelem) + 2 * ielem + 2
-    ielem_3 = nnod_x * (2 * jelem + 2) + 2 * ielem + 2
-    ielem_4 = nnod_x * (2 * jelem + 2) + 2 * ielem
-    ielem_5 = ielem_1 + 1
-    ielem_6 = ielem_2 + nnod_x
-    ielem_7 = ielem_3 - 1
-    ielem_8 = ielem_4 - nnod_x
-    ielem_9 = ielem_8 + 1
-    elem = np.array([ielem_1, ielem_2, ielem_3, ielem_4, ielem_5, ielem_6, ielem_7, ielem_8, ielem_9], dtype=int).T
-    # Build boundary connectivities
-    ibtm = np.arange(nnod_x)
-    itop = nnod_x * (nnod_y - 1) + ibtm[::-1]
-    irgt = np.arange(nnod_x - 1, nnod_x * nnod_y, nnod_x)
-    ilft = irgt[::-1] - (nnod_x - 1)
-    bnd_elem = np.array([ibtm[:-1:2], ibtm[2::2], ibtm[1::2]], dtype=int).T
-    bnd_elem = np.concatenate((bnd_elem, np.array([irgt[:-1:2], irgt[2::2], irgt[1::2]], dtype=int).T))
-    bnd_elem = np.concatenate((bnd_elem, np.array([itop[:-1:2], itop[2::2], itop[1::2]], dtype=int).T))
-    bnd_elem = np.concatenate((bnd_elem, np.array([ilft[:-1:2], ilft[2::2], ilft[1::2]], dtype=int).T))
-    # Find solid interface nodes
-    if parsed_boundaries["bottom"].is_compliant:
-        ibtm_fsi = np.where((np.any(np.isclose(coords[:, 0][:, None], parsed_boundaries["bottom"].interface.x_coords), axis=1)) & (np.isclose(coords[:, 1], 0)))[0]
-        ibtm_wall = np.setdiff1d(ibtm, ibtm_fsi)
-    elif parsed_boundaries["bottom"].kind == "wall":
-        ibtm_fsi = np.array([], dtype=int)
-        ibtm_wall = ibtm
-    else:
-        ibtm_fsi = np.array([], dtype=int)
-        ibtm_wall = np.array([], dtype=int)
-    if parsed_boundaries["top"].is_compliant:
-        itop_fsi = np.where((np.any(np.isclose(coords[:, 0][:, None], parsed_boundaries["top"].interface.x_coords), axis=1)) & (np.isclose(coords[:, 1], cfg.height)))[0]
-        itop_wall = np.setdiff1d(itop, itop_fsi) 
-    elif parsed_boundaries["top"].kind == "wall":
-        itop_fsi = np.array([], dtype=int)
-        itop_wall = itop
-    else:
-        itop_fsi = np.array([], dtype=int)
-        itop_wall = np.array([], dtype=int)
-    # Define nodal and element sets
-    nodes_ = {
-        "left":         np.sort(ilft),
-        "right":        np.sort(irgt),
-        "bottom_wall":  np.sort(ibtm_wall),
-        "bottom_fsi":   np.sort(ibtm_fsi),
-        "bottom":       np.sort(ibtm),
-        "top_wall":     np.sort(itop_wall),
-        "top_fsi":      np.sort(itop_fsi),
-        "top":          np.sort(itop),
-    }
-    elements_ = {}
-    for nodes_set, nodes_ind in nodes_.items():
-        elements_[nodes_set] = np.where(np.all(np.isin(bnd_elem, nodes_ind), axis=1))[0]
-    return Mesh2D(coords=coords, elements=elem, bnd_elements=bnd_elem, nodes_=nodes_, elements_=elements_)
+                if self.n_nodes is None:
+                    self.n_nodes = 3 # Default number of nodes if not specified
+            self.x_coords = np.linspace(self.start, self.end, self.n_nodes)
+        else:
+            # If user gives an array with coordinates, use it to define boundaries
+            if self.x_coords is not None: 
+                self.x_coords = np.sort(np.atleast_1d(self.x_coords))
+            # If no input is specified, assume 1D case
+            else:
+                self.x_coords = np.array([0.0])
+            # Extract number of nodes and start/end coordinates
+            self.n_nodes = len(self.x_coords)
+            self.start = self.x_coords[0]
+            self.end = self.x_coords[-1]
+        # Number of nodes validation
+        if self.n_nodes != 1 and (self.n_nodes < 3 or self.n_nodes % 2 == 0): 
+            raise ValueError(f"{self.n_nodes} is an invalid number of CompliantWall nodes. It must be an odd number >= 3.")
 
-# Wrapper function
-def generate_mesh(cfg: MeshConfig) -> Union[Mesh1D, Mesh2D]:
-    if cfg.nx is None:
-        return generate_mesh_1d(cfg)
-    elif cfg.nz is None:
-        return generate_mesh_2d(cfg)
-    else:
-        raise ValueError("Only 1D and 2D meshes are supported.")
+#=============================================================================
+# Function to add fsi node sets
+#=============================================================================
+def _get_fsi_nodes(coords: np.ndarray, nodes_: dict[str, np.ndarray], boundary: dict[str, str | FluidSolidInterface]) -> np.ndarray:
+    """Given the nodal coordinates, the existing node sets, and the boundary definitions, identify the nodes that belong to the fluid-solid interface (FSI) based on their coordinates and the specified boundaries. The function updates the node sets to include new sets for the FSI nodes and the wall nodes."""
+    # Look for boundaries of kind "wall" or FluidSolidInterface
+    for bnd, kind in boundary.items():
+        # If the boundary contains a fluid-solid interface
+        if isinstance(kind, FluidSolidInterface):
+            if coords.shape[1] == 1: # 1D case 
+                nodes_[bnd + "_fsi"] = nodes_[bnd]
+            else: # 2D case
+                nodes_[bnd + "_fsi"] = np.sort(nodes_[bnd][np.where(np.any(np.isclose(coords[nodes_[bnd], 0][:, None], kind.x_coords[None, :]), axis=1))[0]])
+        elif kind == "wall":
+            nodes_[bnd + "_fsi"] = np.array([], dtype=int)
+        nodes_[bnd + "_wall"] = np.sort(np.setdiff1d(nodes_[bnd], nodes_[bnd + "_fsi"]))
+    return nodes_
+
+#==============================================================================
+# Solid configuration
+#==============================================================================
+@dataclass
+class SolidConfig:
+    """Class to hold the configuration parameters for generating a solid mesh, including the bottom left corner coordinates, unit cell dimensions, number of unit cells, number of elements in each section, material indices, whether quadratic elements are used, and boundary conditions. The class includes validation to ensure that the provided parameters are consistent and can be used to generate a valid solid mesh."""
+    # Bottom left corner coordinates of the solid domain
+    x0: float = None
+    y0: float = 0.0
+    # Unit cell dimensions (tuple for multiple sections or float for single section)
+    cell_width: float | list[float] | np.ndarray = None
+    cell_height: float | list[float] | np.ndarray = 1.0
+    # Number of unit cells in each direction
+    n_cell_x: int = None
+    n_cell_y: int = 1
+    # Number of elements of each section in unit cell (tuple for multiple sections or int for single section)
+    nx: int | list[int] | np.ndarray = None
+    ny: int | list[int] | np.ndarray = 1
+    # Material properties
+    cell_materials: int | list[int] | np.ndarray = 0
+    # Quadratic elements flag
+    quadratic: bool = False
+    # Boundary ID ("top" / "bottom") and types ("fluid" or "wall")
+    boundaries: dict[str, str | list[str] | float | dict[str, float]] = field(default_factory=dict)
+
+    # Convert data to arrays
+    def __post_init__(self):
+        self.cell_height = np.atleast_1d(self.cell_height).astype(float)
+        self.ny = np.atleast_1d(self.ny).astype(int)
+        expected_size = len(self.ny)
+        if len(self.cell_height) != len(self.ny):
+            raise ValueError("Length of cell_height and ny must be the same.")
+        if self.cell_width is not None:
+            self.cell_width = np.atleast_1d(self.cell_width).astype(float)
+            if self.nx is None:
+                self.nx = np.array([1])
+            else:
+                self.nx = np.atleast_1d(self.nx).astype(int)        
+            if self.x0 is None:
+                self.x0 = 0.0
+            if self.n_cell_x is None:
+                self.n_cell_x = 1
+            expected_size = expected_size * len(self.nx)
+            if len(self.cell_width) != len(self.nx):
+                raise ValueError("Length of cell_width and nx must be the same.")
+        self.cell_materials = np.array(self.cell_materials, dtype=int)
+        if self.cell_materials.size != expected_size:
+            raise ValueError("Length of cell_materials must match the total number of sections defined by cell_width and cell_height.")
+        if self.nx is None:
+            self.cell_materials = self.cell_materials.flatten()
+        else:
+            self.cell_materials = self.cell_materials.reshape((len(self.ny), len(self.nx)))
+            
+    # Obtain a FluidSolidInterface object if any of the boundaries is "fluid"
+    def get_fluid_solid_interface(self) -> FluidSolidInterface | None:
+        """Check if any of the boundaries is of type "fluid" and if so, generate a FluidSolidInterface object with the appropriate x coordinates based on the solid mesh configuration. If no boundary is of type "fluid", return None."""
+        if np.any([kind == "fluid" for kind in self.boundaries.values()]):
+            if self.cell_width is None: # 1D case
+                return FluidSolidInterface() 
+            else:
+                x_coords = _get_x_coords(lengths=self.cell_width, n=self.nx, n_cells=self.n_cell_x, x0=self.x0, quadratic=self.quadratic)
+                return FluidSolidInterface(x_coords=x_coords)
+        else:
+            return None
+
+#==============================================================================
+# Fluid configuration
+#==============================================================================
+@dataclass
+class FluidConfig:
+    """Class to hold the configuration parameters for generating a fluid mesh, including the bottom left corner coordinates, unit cell dimensions, number of unit cells, number of elements in each section, spacing options, and boundary conditions. The class includes validation to ensure that the provided parameters are consistent and can be used to generate a valid fluid mesh."""
+    # Unit cell dimensions (tuple for multiple sections or float for single section)
+    width: float = None
+    height: float = 1.0
+    # Number of elements of each section in unit cell (tuple for multiple sections or int for single section)
+    nx: int = None
+    ny: int = 64
+    # Spacing options: "uniform", "geometric"
+    spacing: str = "uniform"
+    growth_rate: tuple[float, int] | tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
+    # Boundary ID ("top" / "bottom") and types ("fluid" or "wall" or "FluidSolidInterface" object)
+    boundaries: dict[str, str | FluidSolidInterface] = field(default_factory=dict)
+
+    # Adjust configuration parameters based on user input
+    def __post_init__(self):
+        # Check if it is 2D case and if any boundary is a FluidSolidInterface object
+        if self.width is not None: # First check if the setting is 2D     
+            # Now we look for the first fsi boundary (if any)
+            fsi_bnd = next((val for val in self.boundaries.values() if isinstance(val, FluidSolidInterface)), None)
+            if fsi_bnd is not None:
+                # This is the fsi section size
+                fsi_size = fsi_bnd.end - fsi_bnd.start
+                # Check that the provided width can accommodate the fsi section
+                if self.width + 1.0e-10 < fsi_size:
+                    raise ValueError(f"Provided width={self.width} is too small to accommodate the fsi boundary with size {fsi_size}.")
+                else:
+                    # This is the required number of elements to accommodate the fsi nodes
+                    n_fsi = (fsi_bnd.n_nodes - 1) // 2 
+                    # Get size of the left and right pads
+                    lft_pad = fsi_bnd.start + 0.5 * self.width
+                    rgt_pad = 0.5 * self.width - fsi_bnd.end
+                    # Check if user provided nx
+                    if self.nx is not None:
+                        # Check that provided nx can accommodate the fsi boundary with the required number of elements
+                        if self.nx < n_fsi:
+                            raise ValueError(f"Provided nx={self.nx} is too small to accommodate the fsi boundary with {fsi_bnd.n_nodes} nodes. It must be at least {n_fsi}.")
+                        # If provided nx is enough, get number of elements on the left and right pads (at least leave 1 element for each existing pad)
+                        else:
+                            n_lft_pad = np.ceil((self.nx - n_fsi) * lft_pad / (self.width - fsi_size)).astype(int) if not np.isclose(lft_pad, 0) else 0
+                            n_rgt_pad = np.ceil((self.nx - n_fsi) * rgt_pad / (self.width - fsi_size)).astype(int) if not np.isclose(rgt_pad, 0) else 0
+                    # If user did not provide nx, we compute the number of elements for the left and right pads based on the size of the pads and the element size in the fsi section
+                    else:
+                        n_lft_pad = np.ceil(lft_pad / (fsi_bnd.x_coords[2] - fsi_bnd.x_coords[0])).astype(int) if not np.isclose(lft_pad, 0) else 0
+                        n_rgt_pad = np.ceil(rgt_pad / (fsi_bnd.x_coords[-1] - fsi_bnd.x_coords[-3])).astype(int) if not np.isclose(rgt_pad, 0) else 0
+                    # Now we express width and nx as arrays with the size of the number of sections (left pad, fsi section, right pad)
+                    self.width = np.array([lft_pad, fsi_size, rgt_pad])
+                    self.nx = np.array([n_lft_pad, n_fsi, n_rgt_pad])
+                    # Finally, we filter out the sections with zero size (if any)
+                    self.width = self.width[self.nx > 0]
+                    self.nx = self.nx[self.nx > 0]
+            else:
+                # If there is no fsi boundary, we check that nx is provided
+                if self.nx is None:
+                    self.nx = 16 # Default number of elements if not specified
+                # We convert width and nx to arrays
+                self.width = np.atleast_1d(self.width).astype(float)
+                self.nx = np.atleast_1d(self.nx).astype(int)
+        # Check that the boundary settings are valid
+        valid_kinds = ["fluid", "wall"]
+        for edge, val in self.boundaries.items():
+            if isinstance(val, str):
+                if val not in valid_kinds:
+                    raise ValueError(f"Invalid boundary type for {edge}: {val}. Must be 'fluid' or 'wall'.")
+            elif not isinstance(val, FluidSolidInterface):
+                raise ValueError(f"Invalid boundary type for {edge}: {val}. Must be a string ('fluid' or 'wall') or a FluidSolidInterface object.")
+
+#==============================================================================    
+# Mesh class object
+#==============================================================================    
+@dataclass
+class Mesh:
+    """Class to represent the mesh of a domain, including the nodal coordinates, element connectivities, boundary element connectivities, and sets of nodes and elements for different regions of the mesh. The class includes properties to easily access important information about the mesh, such as the number of nodes and elements, the dimensions of the problem, and the material indices of each element. The class also includes methods to list the nodes and elements contained in specific sets defined by the user."""
+    # Core data
+    coords: np.ndarray          # Shape (N_nodes, N_dim) - Nodal coordinates
+    elements: np.ndarray        # Shape (N_elems, N_nodes_elem) - Connectivities matrix
+    bnd_elements: np.ndarray    # Shape (N_bnd_elems, N_nodes_elem) - Boundary connectivities matrix
+    # Sets
+    nodes_: dict[str, np.ndarray] = field(default_factory=dict)             # Nodes contained in each set
+    elements_: dict[str | int, np.ndarray] = field(default_factory=dict)    # Elements contained in each set
+    bnd_elements_: dict[str, np.ndarray] = field(default_factory=dict)      # Boundary elements contained in each set
+    
+    # Dimensions
+    @property
+    def n_dim(self) -> int:
+        """Return the spatial dimension of the problem based on the shape of the nodal coordinates array."""
+        return self.coords.shape[1]
+    
+    # x-coordinates
+    @property
+    def x_coords(self) -> np.ndarray:
+        """Return the x coordinates of the nodes in the mesh."""
+        return np.unique(self.coords[:, 0])
+
+    # y-coordinates
+    @property
+    def y_coords(self) -> np.ndarray:
+        """Return the y coordinates of the nodes in the mesh."""
+        if self.n_dim == 1:
+            return np.unique(self.coords)
+        else:
+            return np.unique(self.coords[:, 1])
+
+    # z-coordinates
+    @property
+    def z_coords(self) -> np.ndarray:
+        """Return the z coordinates of the nodes in the mesh."""
+        if self.n_dim < 3:
+            raise ValueError("Mesh does not have a z dimension.")
+        else:
+            return np.unique(self.coords[:, 2])
+
+    # Number of nodes
+    @property
+    def n_nodes(self) -> int:
+        """Return the total number of nodes in the mesh based on the shape of the nodal coordinates array."""
+        return len(self.coords)
+    
+    # Number of elements
+    @property
+    def n_elements(self) -> int:
+        """Return the total number of elements in the mesh based on the shape of the element connectivities array."""
+        return len(self.elements)
+    
+    # Number of boundary elements
+    @property
+    def n_bnd_elements(self) -> int:
+        """Return the total number of boundary elements in the mesh based on the shape of the boundary element connectivities array."""
+        return len(self.bnd_elements)
+    
+    # List of materials
+    @property
+    def materials(self) -> np.ndarray:
+        """Return a list of unique material indices present in the mesh based on the element sets defined by the user. The function iterates through the keys of the 'elements_' dictionary and collects the unique material indices that are integers (assuming that material indices are represented as integers in the element sets)."""
+        mats = []
+        for mat in self.elements_.keys():
+            if isinstance(mat, int):
+                mats.append(mat)
+        return np.array(mats)
+
+    # Base element connectivities
+    @property
+    def base_elements(self) -> np.ndarray:
+        """Return the connectivities of the base elements (the first 2 nodes for line elements and the first 4 nodes for quadrilateral elements) based on the shape of the element connectivities array."""
+        if self.n_dim == 1:
+            return self.elements[:, :2]
+        elif self.n_dim == 2:
+            return self.elements[:, :4]
+    
+    # List of all nodes
+    @property
+    def all_nodes(self) -> np.ndarray:
+        """Return a list of all node indices in the mesh."""
+        return np.arange(self.n_nodes)
+    
+    # List of all boundary nodes
+    @property
+    def bnd_nodes(self) -> np.ndarray:
+        """Return a list of all boundary node indices in the mesh."""
+        return np.unique(self.bnd_elements)
+    
+    # List of all interior nodes
+    @property
+    def int_nodes(self) -> np.ndarray:
+        """Return a list of all interior node indices in the mesh."""
+        return np.setdiff1d(self.all_nodes, self.bnd_nodes)
+    
+    # List of all base element nodes
+    @property
+    def base_nodes(self) -> np.ndarray:
+        """Return a list of all base node indices in the mesh."""
+        return np.unique(self.base_elements)
+    
+    # List of material indices of each element
+    @property
+    def element_materials(self) -> np.ndarray:
+        """Return an array of material indices for each element in the mesh based on the element sets defined by the user. The function initializes an array of zeros and then assigns the material index to the elements that belong to each set based on the keys of the 'elements_' dictionary."""
+        elem_mat = np.zeros(self.n_elements, dtype=int)
+        for mat in self.materials:
+            elem_mat[self.elements_[mat]] = mat
+        return elem_mat
+
+    # List of nodes of a specific nodal set
+    def list_nodes_(self, node_set: str) -> np.ndarray:
+        """Return a list of node indices that belong to a specific nodal set defined by the user. The function checks if the specified node set exists in the 'nodes_' dictionary and returns the corresponding node indices. If the node set is not found, it checks if it is one of the predefined sets ('all', 'bnd', 'int') and returns the appropriate list of nodes. If the node set does not exist, a KeyError is raised."""
+        if node_set in self.nodes_:
+            return self.nodes_[node_set]
+        elif node_set == "all":
+            return self.all_nodes
+        elif node_set == "bnd":
+            return self.bnd_nodes
+        elif node_set == "int":
+            return self.int_nodes
+        else:
+            raise KeyError(f"Node set '{node_set}' does not exist.")
+    
+    # List of base nodes of a specific nodal set
+    def list_base_nodes_(self, node_set: str) -> np.ndarray:
+        """Return a list of base node indices that belong to a specific nodal set defined by the user. The function first retrieves the list of nodes that belong to the specified node set using the 'list_nodes_' method and then returns the intersection of those nodes with the list of base nodes in the mesh."""
+        return np.intersect1d(self.list_nodes_(node_set), self.base_nodes)
+    
+    # List of elements of a specific element set
+    def list_elements_(self, element_set: str) -> np.ndarray:
+        """Return a list of element indices that belong to a specific element set defined by the user. The function checks if the specified element set exists in the 'elements_' dictionary and returns the corresponding element indices. If the element set is not found, it checks if it is 'all' and returns a list of all element indices."""
+        if element_set in self.elements_:
+            return self.elements_[element_set]
+        elif element_set == "all":
+            return np.arange(self.n_elements)
+        else:
+            raise KeyError(f"Element set '{element_set}' does not exist.")
+    
+    # List of boundary elements of a boundary element specific set
+    def list_bnd_elements_(self, bnd_element_set: str) -> np.ndarray:
+        """Return a list of boundary element indices that belong to a specific boundary element set defined by the user. The function checks if the specified boundary element set exists in the 'bnd_elements_' dictionary and returns the corresponding boundary element indices. If the boundary element set is not found, it checks if it is 'all' and returns a list of all boundary element indices."""
+        if bnd_element_set in self.bnd_elements_:
+            return self.bnd_elements_[bnd_element_set]
+        elif bnd_element_set == "all":
+            return np.arange(self.n_bnd_elements)
+        else:
+            raise KeyError(f"Element set '{bnd_element_set}' does not exist.")
+    
+    # List of nodes of a specific element set
+    def list_nodes_elements_(self, element_set: str) -> np.ndarray:
+        """Return a list of node indices that belong to a specific element set defined by the user. The function first retrieves the list of element indices that belong to the specified element set using the 'list_elements_' method and then returns the unique node indices that are part of those elements based on the element connectivities array."""
+        return np.unique(self.elements[self.list_elements_(element_set), :])
+    
+    # List of nodes of a specific material set
+    def list_nodes_materials_(self, material_set: int) -> np.ndarray:
+        """Return a list of node indices that belong to a specific material set defined by the user. The function first retrieves the list of element indices that belong to the specified material set using the 'list_elements_' method and then returns the unique node indices that are part of those elements based on the element connectivities array."""
+        return np.unique(self.elements[self.list_elements_(material_set), :])
+    
+    # List of nodes of a specific boundary element set
+    def list_nodes_bnd_elements_(self, bnd_element_set: str) -> np.ndarray:
+        """Return a list of node indices that belong to a specific boundary element set defined by the user. The function first retrieves the list of boundary element indices that belong to the specified boundary element set using the 'list_bnd_elements_' method and then returns the unique node indices that are part of those boundary elements based on the boundary element connectivities array."""
+        return np.unique(self.bnd_elements[self.list_bnd_elements_(bnd_element_set), :])
+    
+    # List of base nodes of a specific element set
+    def list_base_nodes_elements_(self, element_set: str) -> np.ndarray:
+        """Return a list of base node indices that belong to a specific element set defined by the user. The function first retrieves the list of node indices that belong to the specified element set using the 'list_nodes_elements_' method and then returns the intersection of those nodes with the list of base nodes in the mesh."""
+        return np.intersect1d(self.list_nodes_elements_(element_set), self.base_nodes)
+    
+    # List of base nodes of a specific material set
+    def list_base_nodes_materials_(self, material_set: int) -> np.ndarray:
+        """Return a list of base node indices that belong to a specific material set defined by the user. The function first retrieves the list of element indices that belong to the specified material set using the 'list_elements_' method and then returns the unique node indices that are part of those elements based on the element connectivities array."""
+        return np.intersect1d(self.list_nodes_materials_(material_set), self.base_nodes)
+    
+    # List of base nodes of a specific boundary element set
+    def list_base_nodes_bnd_elements_(self, bnd_element_set: str) -> np.ndarray:
+        """Return a list of base node indices that belong to a specific boundary element set defined by the user. The function first retrieves the list of node indices that belong to the specified boundary element set using the 'list_nodes_bnd_elements_' method and then returns the intersection of those nodes with the list of base nodes in the mesh."""
+        return np.intersect1d(self.list_nodes_bnd_elements_(bnd_element_set), self.base_nodes)
+    
+    # Extract coordinates of a specific node set
+    def coords_(self, node_set: str) -> np.ndarray:
+        """Return the coordinates of nodes in a specific set."""
+        return self.coords[self.list_nodes_(node_set), :]
+    
+    # Extract coordinates for base nodes of a specific node set
+    def base_coords_(self, node_set: str) -> np.ndarray:
+        """Return the coordinates of base nodes in a specific set."""
+        return self.coords[self.list_base_nodes_(node_set), :] 
+
+
+
+#=============================================================================
+# Function to generate the solid mesh
+#=============================================================================
+def generate_solid_mesh(config: SolidConfig) -> Mesh:
+    """Generate a solid mesh based on the provided configuration parameters. The function creates the nodal coordinates, element connectivities, boundary element connectivities, and sets of nodes and elements for different regions of the mesh. The output is a Mesh object that contains all the relevant information about the generated solid mesh."""
+    y_coords = _get_x_coords(config.cell_height, config.ny, n_cells=config.n_cell_y, x0=config.y0, quadratic=config.quadratic)
+    ny = np.sum(config.ny) * config.n_cell_y
+    if config.cell_width is None: # 1D mesh
+        coords = y_coords[:, None]
+        elements, bnd_elements = _get_element_connectivities_L(ny, quadratic=config.quadratic)
+        elements_ = _get_element_sets(config.ny, n_cell_y=config.n_cell_y, cell_materials=config.cell_materials)
+    else: # 2D mesh
+        x_coords = _get_x_coords(config.cell_width, config.nx, n_cells=config.n_cell_x, x0=config.x0, quadratic=config.quadratic)
+        coords = _generate_grid(x_coords, y_coords)
+        nx = np.sum(config.nx) * config.n_cell_x
+        elements, bnd_elements = _get_element_connectivities_Q(nx, ny, quadratic=config.quadratic)
+        elements_ = _get_element_sets(config.ny, n_cell_y=config.n_cell_y, nx=config.nx, n_cell_x=config.n_cell_x, cell_materials=config.cell_materials)
+    nodes_ = _get_node_sets(coords)
+    bnd_elements_ = {}
+    for bnd, node_set in nodes_.items():
+        bnd_elements_[bnd] = np.where(np.all(np.isin(bnd_elements, node_set), axis=1))[0]
+    return Mesh(coords=coords, elements=elements, bnd_elements=bnd_elements, nodes_=nodes_, elements_=elements_, bnd_elements_=bnd_elements_)
+
+#=============================================================================
+# Function to generate the fluid mesh
+#=============================================================================
+def generate_fluid_mesh(config: FluidConfig) -> Mesh:
+    """Generate a fluid mesh based on the provided configuration parameters. The function creates the nodal coordinates, element connectivities, boundary element connectivities, and sets of nodes and elements for different regions of the mesh. The output is a Mesh object that contains all the relevant information about the generated fluid mesh."""
+    y_coords = _get_y_coords(config.height, config.ny, spacing=config.spacing, growth_rate=config.growth_rate)
+    if config.width is None: # 1D mesh
+        coords = y_coords[:, None]
+        elements, bnd_elements = _get_element_connectivities_L(config.ny, quadratic=True)
+        elements_ = _get_element_sets(config.ny)
+    else: # 2D mesh
+        x0 = -0.5 * np.sum(config.width)
+        nx = np.sum(config.nx)
+        x_coords = _get_x_coords(config.width, config.nx, x0=x0, quadratic=True)
+        coords = _generate_grid(x_coords, y_coords)
+        elements, bnd_elements = _get_element_connectivities_Q(nx, config.ny, quadratic=True)
+        elements_ = _get_element_sets(config.ny, nx=config.nx)
+    nodes_ = _get_node_sets(coords)
+    nodes_ = _get_fsi_nodes(coords, nodes_, config.boundaries)
+    bnd_elements_ = {}
+    for bnd, node_set in nodes_.items():
+        bnd_elements_[bnd] = np.where(np.all(np.isin(bnd_elements, node_set), axis=1))[0]
+    return Mesh(coords=coords, elements=elements, bnd_elements=bnd_elements, nodes_=nodes_, elements_=elements_, bnd_elements_=bnd_elements_)
