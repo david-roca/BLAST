@@ -57,33 +57,32 @@ print(f"Most unstable spatial mode: k = {k_sp[0] * fprop.L_ref:.7f}")
 
 # Temporal problem
 k_input = 1.0 / fprop.L_ref
-w_tp, vec_tp, f_tp = fslv.solve_temporal(k_input, fbcs, fmat, target_w=(0.26 / fprop.L_ref), n_modes=500)
+w_tp, vec_tp, f_tp = fslv.solve_temporal(k_input, fbcs, fmat, target_w=(0.26 / fprop.L_ref), n_modes=200)
 print(f"Most unstable temporal mode: w = {w_tp[0] * fprop.L_ref / fprop.V_ref:.7f}")
 
 # Plot eigenvalues
 fig, ax = plt.subplots(1, 4, figsize=(11,3))
-ax[0].plot(np.real(w_tp * fprop.L_ref/ fprop.V_ref), np.imag(w_tp * fprop.L_ref/ fprop.V_ref), '.', color='darkblue', label='Spatial')
-ax[0].set_xlabel(r'Real wave freq. $\omega_r$')
-ax[0].set_ylabel(r'Complex wave freq. $\omega_i$')
+ax[0].plot(np.real(k_sp * fprop.L_ref), np.imag(k_sp * fprop.L_ref), '.', color='teal', label='Spatial')
+ax[0].set_xlabel(r'Real wave number $\kappa_r$')
+ax[0].set_ylabel(r'Complex wave number $\kappa_i$')
 ax[0].hlines(y=0,xmin=-5,xmax=5,linestyle='--',color='red')
-ax[0].set_xlim([-0,1])
+ax[0].set_xlim([-0.5,1.4])
 # Zoom 0
-ax[1].plot(np.real(w_tp * fprop.L_ref/ fprop.V_ref), np.imag(w_tp * fprop.L_ref/ fprop.V_ref), '.', color='darkblue', label='Spatial')
-ax[1].set_xlabel(r'Real wave freq. $\omega_r$')
-ax[1].set_ylim([-2,0.1])
-ax[1].set_xlim([-0,1.0])
+ax[1].plot(np.real(k_sp * fprop.L_ref), np.imag(k_sp * fprop.L_ref), '.', color='teal', label='Spatial')
+ax[1].set_xlabel(r'Real wave number $\kappa_r$')
+ax[1].set_ylim([-0.1,1])
+ax[1].set_xlim([-0.1,1.1])
 ax[1].hlines(y=0,xmin=-5,xmax=5,linestyle='--',color='red')
 # Zoom 2
-ax[2].plot(np.real(w_tp * fprop.L_ref/ fprop.V_ref), np.imag(w_tp * fprop.L_ref/ fprop.V_ref), '.', color='darkblue', label='Spatial')
+ax[2].plot(np.real(w_tp * fprop.L_ref/ fprop.V_ref), np.imag(w_tp * fprop.L_ref/ fprop.V_ref), '.', color='darkblue', label='Temporal')
 ax[2].set_xlabel(r'Real wave freq. $\omega_r$')
-ax[2].set_ylim([-0.5,0.1])
-ax[2].set_xlim([0,1])
 ax[2].hlines(y=0,xmin=-5,xmax=5,linestyle='--',color='red')
+ax[2].set_xlim([-0.01,1])
 # Zoom 3
-ax[3].plot(np.real(w_tp * fprop.L_ref/ fprop.V_ref), np.imag(w_tp * fprop.L_ref/ fprop.V_ref), '.', color='darkblue', label='Spatial')
+ax[3].plot(np.real(w_tp * fprop.L_ref/ fprop.V_ref), np.imag(w_tp * fprop.L_ref/ fprop.V_ref), '.', color='darkblue', label='Temporal')
 ax[3].set_xlabel(r'Real wave freq. $\omega_r$')
-ax[3].set_ylim([-0.06,0.05])
-ax[3].set_xlim([0.2,0.3])
+ax[3].set_ylim([-1.0,0.1])
+ax[3].set_xlim([0,1])
 ax[3].hlines(y=0,xmin=-5,xmax=5,linestyle='--',color='red')
 plt.hlines
 plt.tight_layout()
