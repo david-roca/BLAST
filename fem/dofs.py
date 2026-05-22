@@ -190,6 +190,38 @@ class SolidDofHandler(DofHandler):
         return np.sort(np.concatenate((self.u_dofs_(node_set).flatten(), self.q_dofs_(node_set).flatten())))
 
 #======================================================================
+# COmpliant wall DOF handler class
+#======================================================================
+@dataclass
+class CompliantWallDofHandler(DofHandler):
+    """
+    Lightweight DOF handler designed exclusively for a compliant wall mesh.
+    Enforces a single degree of freedom per node representing vertical (y) displacement only.
+    """
+    # Auto-populated properties to match DofHandler tracking API
+    u_dofs: np.ndarray = field(init=False)
+
+    def _compute_element_dofs(self):
+        n_nodes = self.mesh.n_nodes
+        n_dim = 1  # Force exactly 1 vertical DOF per node
+        # Every node gets exactly 1 vertical displacement DOF
+        self.u_dofs = np.arange(n_nodes, dtype=int).reshape((n_nodes, n_dim))    
+        # Element matrix footprint connection map mapping directly to structural elements
+        n_elem = self.mesh.n_elements
+        nodes_per_elem = self.mesh.elements.shape[1]    
+        # Reshape localized node variables into elemental connection layouts
+        # For a 3-node quadratic element, this will result in 3 DOFs per element
+        self.element_dofs = self.u_dofs[self.mesh.elements].reshape((n_elem, nodes_per_elem * n_dim))
+
+    def u_dofs_(self, node_set: str) -> np.ndarray:
+        """Return vertical displacement DOFs for localized coordinate groups."""
+        return self.u_dofs[self.mesh.list_nodes_(node_set), :]
+
+    def dofs_(self, node_set: str) -> np.ndarray:
+        """Return combined global index variables for the subset region."""
+        return self.u_dofs_(node_set).flatten()
+    
+#======================================================================
 # Fluid DOF handler class
 #======================================================================
 @dataclass
@@ -393,3 +425,147 @@ class CoupledDofHandler:
         for key in self.solid_dofs.keys():
             all_u_dofs.append(self.u_dofs_[key])
         return np.concatenate(all_u_dofs)
+
+#==============================================================================
+# Compliant wall coupling DOF handler
+#==============================================================================
+
+@dataclass
+class FluidCompliantDofHandler:
+    """
+    DOF handler explicitly for fluid meshes coupled with 1-DOF compliant walls.
+    Combines fluid DOFs with localized vertical wall displacement DOFs (eta) 
+    without requiring structural continuum handlers.
+    """
+    fluid_dofs: FluidDofHandler
+    # Flexible input: Can accept a single Mesh or a dictionary mapping string keys to Meshes
+    compliant_meshes: Mesh | dict[str, Mesh]
+    
+    # Global Tracking Arrays
+    all_dofs: np.ndarray = field(init=False)
+    n_dofs: int = field(init=False)
+    
+    # Domain Local Arrays (Globalized Index Layouts)
+    v_dofs: np.ndarray = field(init=False)     # Fluid Velocity DOFs
+    p_dofs: np.ndarray = field(init=False)     # Fluid Pressure DOFs
+    f_dofs: np.ndarray = field(init=False)     # Total Fluid DOFs
+    eta_dofs_: dict[str, np.ndarray] = field(init=False)  # Wall Vertical Displacement DOFs (\eta)
+    
+    offsets: dict[str, int] = field(init=False)
+    n_dom: int = field(init=False)
+
+    @staticmethod
+    def _shift_dofs(dofs_array: np.ndarray, offset: int) -> np.ndarray:
+        """Shift the DOF indices in the given array by the specified offset, while preserving the -1 values for non-existent DOFs."""
+        shifted = dofs_array.copy()
+        shifted[shifted != -1] += offset
+        return shifted
+
+    def __post_init__(self):
+        """Linearly partition the tracking matrix space for walls and fluid."""
+        self.eta_dofs_ = {}
+        all_dofs_list = []
+        self.offsets = {}
+        current_offset = 0
+
+        # --- AUTO-CONVERT SINGLE MESH TO DICTIONARY USING FMESH BOUNDARIES ---
+        if not isinstance(self.compliant_meshes, dict):
+            raw_mesh = self.compliant_meshes
+            deduced_key = "bottom_compliant"  # safe fallback
+            
+            for bnd_name, bnd_type in self.fluid_dofs.mesh.nodes_.items():
+                if "compliant" in str(bnd_type).lower() or "compliant" in bnd_name.lower():
+                    if "top" in bnd_name.lower():
+                        deduced_key = "top_compliant"
+                    elif "bottom" in bnd_name.lower():
+                        deduced_key = "bottom_compliant"
+                    break
+            
+            meshes_dict = {deduced_key: raw_mesh}
+        else:
+            meshes_dict = self.compliant_meshes
+
+        # 1. Process any Bottom Compliant boundaries first (keeps indexing uniform)
+        bottom_keys = [k for k in meshes_dict.keys() if "bottom" in k.lower()]
+        for key in bottom_keys:
+            mesh = meshes_dict[key]
+            n_nodes = mesh.n_nodes
+            
+            self.offsets[key] = current_offset
+            local_eta = np.arange(n_nodes, dtype=int).reshape((n_nodes, 1))
+            self.eta_dofs_[key] = self._shift_dofs(local_eta, current_offset)
+            
+            all_dofs_list.extend(self.eta_dofs_[key].flatten())
+            current_offset += n_nodes
+
+        # 2. Append the Fluid Domain
+        self.offsets["fluid"] = current_offset
+        self.f_dofs = self.fluid_dofs.all_dofs 
+        self.v_dofs = self.fluid_dofs.v_dofs   
+        self.p_dofs = self.fluid_dofs.p_dofs   
+        
+        all_dofs_list.extend(self._shift_dofs(self.f_dofs, current_offset))
+        current_offset += self.fluid_dofs.n_dofs
+
+        # 3. Process any Top Compliant boundaries last
+        top_keys = [k for k in meshes_dict.keys() if "top" in k.lower()]
+        for key in top_keys:
+            mesh = meshes_dict[key]
+            n_nodes = mesh.n_nodes
+            
+            self.offsets[key] = current_offset
+            local_eta = np.arange(n_nodes, dtype=int).reshape((n_nodes, 1))
+            self.eta_dofs_[key] = self._shift_dofs(local_eta, current_offset)
+            
+            all_dofs_list.extend(self.eta_dofs_[key].flatten())
+            current_offset += n_nodes
+
+        # Finalize global properties
+        self.n_dofs = current_offset
+        self.all_dofs = np.array(all_dofs_list, dtype=int)
+        self.n_dom = len(self.offsets)
+
+        print(
+            f"FluidCompliantDofHandler initialized with {self.n_dofs} total DOFs, "
+            f"including {self.n_dofs_eta} compliant wall displacement DOFs (eta), "
+            f"{self.n_dofs_v} fluid velocity DOFs, and {self.n_dofs_p} fluid pressure DOFs."
+        )
+
+    def global_dofs_from_(self, domain_key: str, attr_name: str, *args, **kwargs) -> np.ndarray:
+        """Fetch shifted tracking subsets safely from fluid or wall spaces."""
+        if domain_key == "fluid":
+            attr = getattr(self.fluid_dofs, attr_name)
+            local_dofs = attr(*args, **kwargs) if callable(attr) else attr
+            return self._shift_dofs(local_dofs, self.offsets["fluid"])
+        else:
+            # Recognize both eta specific requests or generic fallback "dofs_" requests
+            if attr_name in ("eta_dofs_", "dofs_", "u_dofs_"):
+                return self.eta_dofs_[domain_key]
+            raise AttributeError(f"Compliant walls do not contain property: {attr_name}")
+
+    @property
+    def mesh(self):
+        """Default fallback to fluid mesh space topology layout."""
+        return self.fluid_dofs.mesh
+
+    @property
+    def eta_dofs(self) -> np.ndarray:
+        """Return combined vertical tracking indices (\eta) for all compliant surfaces."""
+        all_eta = [self.eta_dofs_[k].flatten() for k in self.eta_dofs_]
+        return np.concatenate(all_eta) if all_eta else np.array([], dtype=int)
+
+    # --- SYSTEM PROPERTIES WITH ETA NOTATION ---
+    @property
+    def n_dofs_eta(self) -> int:
+        """Return the total number of compliant wall displacement DOFs."""
+        return self.eta_dofs.size
+
+    @property
+    def n_dofs_v(self) -> int:
+        """Return the total number of fluid velocity DOFs."""
+        return self.fluid_dofs.n_dofs_v
+
+    @property
+    def n_dofs_p(self) -> int:
+        """Return the total number of fluid pressure DOFs."""
+        return self.fluid_dofs.n_dofs_p

@@ -1,6 +1,6 @@
 import numpy as np
 import scipy.sparse as sp
-from fem.dofs import FluidDofHandler, SolidDofHandler, CoupledDofHandler
+from fem.dofs import FluidDofHandler, SolidDofHandler, CoupledDofHandler, FluidCompliantDofHandler
 
 #==============================================================================
 # Function to build the projection matrix P0 for both fluid and solid BCs
@@ -278,3 +278,69 @@ class FSIBoundaryConditions:
             # Assemble into the global K_spring matrix
             K_spring = K_spring + sp.coo_matrix((K_spring_data.data, (rows, cols)), shape=(self.n_dofs, self.n_dofs)).tocsc()
         return K_spring
+
+#==============================================================================
+# COmpliant wall boundary conditions class
+#==============================================================================
+class CompliantBoundaryConditions:
+    """Handles the coupled boundary conditions for fluid interfaces bounded by compliant walls"""
+    def __init__(self, dofs: FluidCompliantDofHandler, fluid_bcs: FluidBoundaryConditions):
+        self.dofs = dofs
+        self.fluid_bcs = fluid_bcs
+        self.n_dofs = self.dofs.n_dofs
+        # Global free DOFs are the fluid's uncoupled free DOFs 
+        free_dofs_list = [fluid_bcs.free_dofs + self.dofs.offsets["fluid"]]
+        
+        for key in self.dofs.offsets.keys():
+            if key != "fluid":
+                # Compliant walls do not have inherent fixed constraints, all their eta nodes are active
+                wall_global_dofs = np.arange(self.dofs.eta_dofs_[key].size) + self.dofs.offsets[key]
+                free_dofs_list.append(wall_global_dofs)
+        self.free_dofs = np.concatenate(free_dofs_list).astype(int)
+        self.n_free_dofs = len(self.free_dofs)
+        
+        # Reverse lookup array: maps global index -> compressed free index
+        self.global2free_dofs = np.full(self.n_dofs, -1, dtype=int)
+        self.global2free_dofs[self.free_dofs] = np.arange(self.n_free_dofs)
+        # Build the baseline base projection matrix
+        self.P = self._build_uncoupled_projection_matrix()
+        # Build kinematic coupling matrices
+        self.Y, self.X0, self.X1, self.Z0, self.Z1 = self._build_compliant_coupling_matrices()
+
+    def _build_uncoupled_projection_matrix(self) -> sp.csc_matrix:
+        """Assembles the uncoupled background projection mappings."""
+        blocks = []
+        for key in self.dofs.offsets.keys():
+            if key == "fluid":
+                blocks.append(self.fluid_bcs.P)
+            else:
+                n_w_nodes = self.dofs.eta_dofs_[key].size
+                blocks.append(sp.eye(n_w_nodes, format="csc"))
+        return sp.block_diag(blocks, format="csc")
+
+    def _build_compliant_coupling_matrices(self) -> tuple[sp.csc_matrix, ...]:
+        """Assembles coupling operators linking wall eta to fluid boundary velocities."""
+        Y  = sp.csc_matrix((self.n_dofs, self.n_free_dofs))
+        X0 = sp.csc_matrix((self.n_dofs, self.n_free_dofs))
+        X1 = sp.csc_matrix((self.n_dofs, self.n_free_dofs))
+        Z0 = sp.csc_matrix((self.n_dofs, self.n_free_dofs))
+        Z1 = sp.csc_matrix((self.n_dofs, self.n_free_dofs))
+        # Loop through your configured compliant domains (e.g., 'bottom_compliant', 'top_compliant')
+        for dom_key in self.dofs.offsets.keys():
+            if dom_key == "fluid":
+                continue
+            # Get global displacement DOFs for this wall
+            wall_global_eta = np.arange(self.dofs.eta_dofs_[dom_key].size) + self.dofs.offsets[dom_key]
+            free_wall_eta = self.global2free_dofs[wall_global_eta]
+            # Identify the corresponding fluid boundary name from the key string
+            bnd_name = "bottom" if "bottom" in dom_key.lower() else "top"
+            # Fetch the global fluid velocity DOFs sitting on this specific boundary
+            fluid_v_dofs = self.dofs.fluid_dofs.v_dofs_(bnd_name) + self.dofs.offsets["fluid"]
+            # Y matrix: maps eta to vertical velocity (v) -> column index 1
+            Y = Y + sp.coo_matrix((np.ones_like(free_wall_eta), (fluid_v_dofs[:, 1], free_wall_eta)), shape=(self.n_dofs, self.n_free_dofs)).tocsc()
+            # X matrices: map eta to horizontal velocity (u) -> column index 0
+            if bnd_name == "bottom":
+                X0 = X0 + sp.coo_matrix((np.ones_like(free_wall_eta), (fluid_v_dofs[:, 0], free_wall_eta)), shape=(self.n_dofs, self.n_free_dofs)).tocsc()
+            else:
+                X1 = X1 + sp.coo_matrix((np.ones_like(free_wall_eta), (fluid_v_dofs[:, 0], free_wall_eta)), shape=(self.n_dofs, self.n_free_dofs)).tocsc()
+        return Y, X0, X1, Z0, Z1

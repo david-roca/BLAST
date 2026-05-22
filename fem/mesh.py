@@ -267,9 +267,18 @@ def _get_fsi_nodes(coords: np.ndarray, nodes_: dict[str, np.ndarray], boundary: 
                 nodes_[bnd + "_fsi"] = nodes_[bnd]
             else: # 2D case
                 nodes_[bnd + "_fsi"] = np.sort(nodes_[bnd][np.where(np.any(np.isclose(coords[nodes_[bnd], 0][:, None], kind.x_coords[None, :]), axis=1))[0]])
+            # Explicitly define the missing compliant key so the math line doesn't crash
+            nodes_[bnd + "_compliant"] = np.array([], dtype=int)
+        elif kind == "compliant":
+            # No need to look for kind.x_coords.
+            nodes_[bnd + "_compliant"] = nodes_[bnd]
+            # Explicitly define the missing fsi key for the compliant boundary
+            nodes_[bnd + "_fsi"] = np.array([], dtype=int)
         elif kind == "wall":
             nodes_[bnd + "_fsi"] = np.array([], dtype=int)
-        nodes_[bnd + "_wall"] = np.sort(np.setdiff1d(nodes_[bnd], nodes_[bnd + "_fsi"]))
+            # Explicitly define the missing compliant key for the wall boundary
+            nodes_[bnd + "_compliant"] = np.array([], dtype=int)
+        nodes_[bnd + "_wall"] = np.sort(np.setdiff1d(nodes_[bnd], np.union1d(nodes_[bnd + "_fsi"], nodes_[bnd + "_compliant"])))
     return nodes_
 
 #==============================================================================
@@ -352,7 +361,7 @@ class FluidConfig:
     # Spacing options: "uniform", "geometric"
     spacing: str = "uniform"
     growth_rate: tuple[float, int] | tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
-    # Boundary ID ("top" / "bottom") and types ("fluid" or "wall" or "FluidSolidInterface" object)
+    # Boundary ID ("top" / "bottom") and types ("fluid" or "wall" or "FluidSolidInterface" or "compliant" object)
     boundaries: dict[str, str | FluidSolidInterface] = field(default_factory=dict)
 
     # Adjust configuration parameters based on user input
@@ -400,13 +409,13 @@ class FluidConfig:
                 self.width = np.atleast_1d(self.width).astype(float)
                 self.nx = np.atleast_1d(self.nx).astype(int)
         # Check that the boundary settings are valid
-        valid_kinds = ["fluid", "wall"]
+        valid_kinds = ["fluid", "wall", "compliant"]
         for edge, val in self.boundaries.items():
             if isinstance(val, str):
                 if val not in valid_kinds:
-                    raise ValueError(f"Invalid boundary type for {edge}: {val}. Must be 'fluid' or 'wall'.")
+                    raise ValueError(f"Invalid boundary type for {edge}: {val}. Must be 'fluid', 'wall', or 'compliant'.")
             elif not isinstance(val, FluidSolidInterface):
-                raise ValueError(f"Invalid boundary type for {edge}: {val}. Must be a string ('fluid' or 'wall') or a FluidSolidInterface object.")
+                raise ValueError(f"Invalid boundary type for {edge}: {val}. Must be a string ('fluid','wall', or 'compliant') or a FluidSolidInterface object.")
 
 #==============================================================================    
 # Mesh class object
@@ -602,7 +611,49 @@ class Mesh:
         """Return the coordinates of base nodes in a specific set."""
         return self.coords[self.list_base_nodes_(node_set), :] 
 
+#=============================================================================
+# Function to generate Compliant Wall Mesh
+#=============================================================================
+def generate_compliant_wall_mesh(config: FluidConfig) -> Mesh:
+    """
+    Generates a standalone 1-vertical-layer Mesh object representing a compliant wall.
+    Ensures horizontal node distributions match the fluid mesh baseline one-to-one.
+    """
+    # Force a single standalone height index (baseline)
+    y_coords = np.array([0.0]) if config.width is None else _get_y_coords(0.0, 0, spacing=config.spacing)
+    
+    if config.width is None: # 1D mesh case
+        coords = y_coords[:, None]
+        elements = np.array([[0, 0]], dtype=int)
+        bnd_elements = np.array([[0]], dtype=int)
+        elements_ = {0: np.array([0], dtype=int)}
+        
+    else: # 2D mesh case
+        x0 = -0.5 * np.sum(config.width)
+        # Keep quadratic=True so that its midpoint nodes match the fluid mesh quadratic layout!
+        x_coords = _get_x_coords(config.width, config.nx, x0=x0, quadratic=True)
+        # FIX: Pass all x_coords so the horizontal spanning matches the fluid perfectly!
+        coords = _generate_grid(x_coords, y_coords)
+        # Structural 1D edge elements spanning along the baseline nodes
+        n_nodes_x = len(x_coords)
+        elem_list = []
+        # Build 3-node quadratic line elements matching the fluid layout
+        for i in range(0, n_nodes_x - 1, 2):
+            if i + 2 < n_nodes_x:
+                elem_list.append([i, i + 2, i + 1])
+        elements = np.array(elem_list, dtype=int) if len(elem_list) > 0 else np.array([[0, 0, 0]], dtype=int)
+        bnd_elements = np.array([[0], [n_nodes_x - 1]], dtype=int) # End points are boundaries
+        elements_ = {0: np.arange(len(elements), dtype=int)}
 
+    # Build Nodal and Boundary Sets exactly like fluid routing functions
+    nodes_ = _get_node_sets(coords)
+    nodes_ = _get_fsi_nodes(coords, nodes_, config.boundaries)
+    
+    bnd_elements_ = {}
+    for bnd, node_set in nodes_.items():
+        bnd_elements_[bnd] = np.where(np.all(np.isin(bnd_elements, node_set), axis=1))[0]        
+        
+    return Mesh(coords=coords, elements=elements, bnd_elements=bnd_elements, nodes_=nodes_, elements_=elements_, bnd_elements_=bnd_elements_)
 
 #=============================================================================
 # Function to generate the solid mesh

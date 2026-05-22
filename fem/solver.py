@@ -3,15 +3,15 @@ import scipy.sparse as sp
 from scipy.sparse.linalg import eigs, factorized, LinearOperator
 import time
 from fem.physics import FluidProperties
-from fem.dofs import FluidDofHandler, CoupledDofHandler
+from fem.dofs import FluidDofHandler, CoupledDofHandler, FluidCompliantDofHandler
 from fem.assembly import FluidMatrices, SolidMatrices
-from fem.bcs import FluidBoundaryConditions, FSIBoundaryConditions
+from fem.bcs import FluidBoundaryConditions, FSIBoundaryConditions, CompliantBoundaryConditions
 
 #==============================================================================
 # Stability solver class definition
 #==============================================================================
 class StabilitySolver:
-    def __init__(self, dofs: FluidDofHandler | CoupledDofHandler, properties: FluidProperties):
+    def __init__(self, dofs: FluidDofHandler | CoupledDofHandler | FluidCompliantDofHandler, properties: FluidProperties):
         # Core variables
         self.dofs = dofs
         self.props = properties
@@ -62,12 +62,11 @@ class StabilitySolver:
         F = sp.diags(f_diag, format='csc')
         return Q, F, gamma
     
-    def _assemble_global_matrices(self, fluid_matrices: FluidMatrices, solid_matrices: dict[str, SolidMatrices] = None, block_shear: bool = False) -> tuple[sp.spmatrix, sp.spmatrix, sp.spmatrix, sp.spmatrix, sp.spmatrix, sp.spmatrix, sp.spmatrix, sp.spmatrix,]:
+    def _assemble_global_matrices(self, fluid_matrices: FluidMatrices, solid_matrices: dict[str, SolidMatrices] = None, block_shear: bool = False, compliant_prop: dict[str, dict] = None) -> tuple[sp.spmatrix, sp.spmatrix, sp.spmatrix, sp.spmatrix, sp.spmatrix, sp.spmatrix, sp.spmatrix, sp.spmatrix,]:
         """Assembles the global system matrices for the coupled FSI problem. Returns the matrices for the following system:
         [(K0 + ik * K1 + k^2 * K11) - iw * (C0 + ik * C1 + k^2 * C11) - w^2 * (M0 + ik * M1 + w^2 * M2)] * {x} = {f}
         """
-        if solid_matrices is not None:
-            # Initialize block matrices (None is interpreted as zero blocks by sp.bmat)
+        if solid_matrices is not None or isinstance(self.dofs, FluidCompliantDofHandler):
             n_dom = self.dofs.n_dom
             K0_blocks  = [[None for _ in range(n_dom)] for _ in range(n_dom)]
             K1_blocks  = [[None for _ in range(n_dom)] for _ in range(n_dom)]
@@ -78,9 +77,12 @@ class StabilitySolver:
             M0_blocks  = [[None for _ in range(n_dom)] for _ in range(n_dom)]
             M1_blocks  = [[None for _ in range(n_dom)] for _ in range(n_dom)]
             M2_blocks  = [[None for _ in range(n_dom)] for _ in range(n_dom)]
+            E4_blocks  = [[None for _ in range(n_dom)] for _ in range(n_dom)]
+
             for i, dom_key in enumerate(self.dofs.offsets.keys()):
+                print('Assembling block for domain:', dom_key)
                 if dom_key == "fluid":
-                    # Fluid blocks
+                    # Fluid block
                     n_dofs = self.dofs.fluid_dofs.n_dofs
                     K0_blocks[i][i]  = fluid_matrices.K0 + fluid_matrices.C0 + fluid_matrices.D0
                     K1_blocks[i][i]  = fluid_matrices.K1 + fluid_matrices.C1 + fluid_matrices.D1
@@ -91,12 +93,11 @@ class StabilitySolver:
                     M0_blocks[i][i]  = sp.csc_matrix((n_dofs, n_dofs))
                     M1_blocks[i][i]  = sp.csc_matrix((n_dofs, n_dofs))
                     M2_blocks[i][i]  = sp.csc_matrix((n_dofs, n_dofs))
-                else:
-                    # Solid blocks
-                    if block_shear: # If block_shear flag is True, 
-                        fact = 0.0
-                    else:
-                        fact = 1.0
+                    E4_blocks[i][i]  = sp.csc_matrix((n_dofs, n_dofs))
+                
+                elif solid_matrices is not None and dom_key in solid_matrices:
+                    # Solid block
+                    fact = 0.0 if block_shear else 1.0
                     K0_blocks[i][i]  = solid_matrices[dom_key].K0
                     K1_blocks[i][i]  = solid_matrices[dom_key].K1 * fact
                     K11_blocks[i][i] = solid_matrices[dom_key].K11 * fact
@@ -106,7 +107,33 @@ class StabilitySolver:
                     M0_blocks[i][i]  = solid_matrices[dom_key].M0
                     M1_blocks[i][i]  = solid_matrices[dom_key].M1 * fact
                     M2_blocks[i][i]  = solid_matrices[dom_key].M2
-            # Combine the blocks using scipy.sparse.bmat
+                    # Additional matrix used for compliant wall modeling (null matrix in the solid case)
+                    E4_blocks[i][i]  = solid_matrices[dom_key].K0 * 0
+
+                elif isinstance(self.dofs, FluidCompliantDofHandler):
+                    # Compliant wall block
+                    n_w_nodes = self.dofs.eta_dofs_[dom_key].size     
+                    print('nodes compliant:', n_w_nodes)               
+                    # Fallback default values if no custom properties dictionary was supplied
+                    props = {'m': 0.0, 'd': 0.0, 'k': 0.0, 'T': 0.0, 'B': 0.0}
+                    print('Default compliant wall properties:', props)
+                    if compliant_prop and dom_key in compliant_prop:
+                        props.update(compliant_prop[dom_key])
+                    # Generate diagonal matrix properties matching the wall's node size
+                    K0_blocks[i][i]  = sp.diags([props['k']] * n_w_nodes, format='csc')
+                    K1_blocks[i][i]  = sp.csc_matrix((n_w_nodes, n_w_nodes))
+                    K11_blocks[i][i] = sp.diags([props['m']] * n_w_nodes, format='csc')
+                    C0_blocks[i][i]  = sp.csc_matrix((n_w_nodes, n_w_nodes))
+                    C1_blocks[i][i]  = sp.csc_matrix((n_w_nodes, n_w_nodes))
+                    C11_blocks[i][i] = sp.csc_matrix((n_w_nodes, n_w_nodes))
+                    M0_blocks[i][i]  = sp.csc_matrix((n_w_nodes, n_w_nodes))
+                    M1_blocks[i][i]  = sp.csc_matrix((n_w_nodes, n_w_nodes))
+                    M2_blocks[i][i]  = sp.csc_matrix((n_w_nodes, n_w_nodes))
+                    E4_blocks[i][i]  = sp.diags([props['B']] * n_w_nodes, format='csc')
+                    print('compliant wall matrix E4 is defined as:', E4_blocks[i][i].diagonal())
+                    print('compliant wall matrix K0 is defined as:', K0_blocks[i][i].diagonal())
+                    print('compliant wall matrix K11 is defined as:', K11_blocks[i][i].diagonal())
+            # Combine the dynamic block structures
             K0  = sp.bmat(K0_blocks,  format='csc')
             K1  = sp.bmat(K1_blocks,  format='csc')
             K11 = sp.bmat(K11_blocks, format='csc')
@@ -116,9 +143,12 @@ class StabilitySolver:
             M0  = sp.bmat(M0_blocks,  format='csc')
             M1  = sp.bmat(M1_blocks,  format='csc')
             M2  = sp.bmat(M2_blocks,  format='csc')
+            E4  = sp.bmat(E4_blocks,  format='csc')
+            print('compliant wall matrix E0 is defined as:', K0.diagonal())
+            print("The size of the matrices is:",K0.shape)
+        # Only Fluid System
         else:
             n = self.dofs.n_dofs
-            # Define fluid-only system matrices
             K0  = fluid_matrices.K0 + fluid_matrices.C0 + fluid_matrices.D0
             K1  = fluid_matrices.K1 + fluid_matrices.C1 + fluid_matrices.D1
             K11 = fluid_matrices.K11
@@ -128,59 +158,70 @@ class StabilitySolver:
             M0  = sp.csc_matrix((n, n))
             M1  = sp.csc_matrix((n, n))
             M2  = sp.csc_matrix((n, n))
-        return K0, K1, K11, C0, C1, C11, M0, M1, M2
+            E4  = sp.csc_matrix((n, n))
+        return K0, K1, K11, C0, C1, C11, M0, M1, M2, E4
 
-    def solve_spatial(self, input_w: float, bcs: FluidBoundaryConditions | FSIBoundaryConditions, fluid_matrices: FluidMatrices, target_k: float = 0.0, n_modes: int = 10, 
-                      solid_matrices: dict[str, SolidMatrices] = None, block_shear: bool = False) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    def solve_spatial(self, input_w: float, bcs: FluidBoundaryConditions | FSIBoundaryConditions | CompliantBoundaryConditions, fluid_matrices: FluidMatrices, target_k: float = 0.0, n_modes: int = 10, 
+                      solid_matrices: dict[str, SolidMatrices] = None, block_shear: bool = False, compliant_prop: dict[str, dict] = None) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Solves spatial stability (given frequency, solves for wavenumber)"""
-        # Check if the system is coupled
+        # Check system setups
         is_coupled = isinstance(self.dofs, CoupledDofHandler)
+        is_compliant = isinstance(self.dofs, FluidCompliantDofHandler)
+        is_moving_boundary = is_coupled or is_compliant  # True for both FSI and Compliant walls
         # Retrieve scaling parameters
         L_ref = self.props.L_ref
-        V_ref = self.props.V_ref
+        V_ref = self.props.V_ref        
         # Assemble global system matrices
-        K0, K1, K11, C0, C1, C11, M0, M1, M2 = self._assemble_global_matrices(fluid_matrices, solid_matrices, block_shear)
-        # Add springs stiffness contribution to K0 if the system is coupled (only for the solid DOFs)
+        # Now compliant_prop safely forwards your dictionary down to _assemble_global_matrices!
+        K0, K1, K11, C0, C1, C11, M0, M1, M2, E4 = self._assemble_global_matrices(fluid_matrices, solid_matrices, block_shear, compliant_prop)
+        # Add springs stiffness contribution to K0 if the system is a continuum coupled FSI system
         if is_coupled:
             K0 += bcs.K_spring
         # Build scaling matrices
         Q, F, gamma = self._build_scaling_matrices(K0_global=K0)
         # Get non-dimensionalized target wavenumber
+        print(Q.shape)
+        print(Q)
+
+
         k = target_k * L_ref
         # Auxiliary matrices
         Ks = K0  - 1j * input_w * C0 - input_w**2 * (M0 + input_w**2 * M2) 
         Cs = K1  - 1j * input_w * C1 - input_w**2 * M1
         Ms = K11 - 1j * input_w * C11
+        Es = E4
+        print(Es)
         # Boundary conditions matrices
         Is = Q @ bcs.P
         Hs = bcs.P.T @ F
-        if is_coupled:
+        # Flag if the wall moves (FSI or Compliant)
+        if is_moving_boundary:
             # Get base flow velocity gradients at the fsi interfaces
-            _ , dU_dy_0 =self.props.get_base_flow(y=0.0)
-            _ , dU_dy_1 =self.props.get_base_flow(y=self.dofs.fluid_dofs.mesh.y_coords[-1])
+            # For compliant walls, we pull the y-limits dynamically from the fluid sub-mesh handler
+            fluid_handler = self.dofs.fluid_dofs if is_compliant else self.dofs.fluid_dofs
+            _, dU_dy_0 = self.props.get_base_flow(y=0.0)
+            _, dU_dy_1 = self.props.get_base_flow(y=fluid_handler.mesh.y_coords[-1])
             dU_dy_bottom = [dU_dy_0, 0.0]
             dU_dy_top    = [dU_dy_1, 0.0]
-            # Apply FSI coupling conditions
+            # Apply coupling conditions
             Is = Is - (dU_dy_bottom[0] * L_ref / V_ref) * (Q @ bcs.X0) - (dU_dy_top[0] * L_ref / V_ref) * (Q @ bcs.X1) \
                     - (dU_dy_bottom[1] * L_ref / V_ref) * (Q @ bcs.Z0) - (dU_dy_top[1] * L_ref / V_ref) * (Q @ bcs.Z1) \
                     - 1j * (input_w * L_ref / V_ref) * (Q @ bcs.Y)
-            Hs = Hs + gamma * (bcs.Y.T @ F)
+            Hs = Hs + gamma * (bcs.Y.T @ F)    
         # Linearized system matrices
-        #   (Hs * [ Ks + ik * Cs + k^2 * Ms ] * Is) * {x} = 0 (k with dimensions)
-        # or
-        #   (Hs * [ Ks + lambda / L_ref * Cs - lambda^2 / L_ref^2 * Ms ] * Is) * {x} = 0
         A_list = [
             Hs @ Ks @ Is,
             (1.0 / L_ref) * (Hs @ Cs @ Is),
            -(1.0 / L_ref)**2 * (Hs @ Ms @ Is)
         ]
-        # Solve generalized eigenvalues problem [A_list_[0] + lambda * A_list[1] + lambda^2 * A_list[2]] {x} = 0
-        eigvals, eigvecs = neigs(A_list, n_modes, 1j *k)   # eigvals = lambda
+        # Solve generalized eigenvalues problem
+        eigvals, eigvecs = neigs(A_list, n_modes, 1j * k)   
         # Recover wavenumber units
-        eigvals = -1j * eigvals * (1.0 / L_ref)             # eigvals = k (with units)
+        eigvals = -1j * eigvals * (1.0 / L_ref)            
         # Normalize eigenvector
-        eigvecs = Is @ eigvecs # Recover boundary conditions (we give them full units but they will be normalized out in the end)
-        v_dofs = self.dofs.v_dofs.flatten()
+        eigvecs = Is @ eigvecs 
+        # Map normalization to the correct fluid velocity DOFs depending on handler structure
+        v_dofs = self.dofs.fluid_dofs.v_dofs.flatten() if is_compliant else self.dofs.v_dofs.flatten()
         fact = np.sqrt(np.sum(eigvecs[v_dofs, :].conj() * (C0[v_dofs, :][:, v_dofs] @ eigvecs[v_dofs, :]), axis=0))
         eigvecs = eigvecs / fact[None, :]
         # Reaction forces vector
@@ -196,7 +237,7 @@ class StabilitySolver:
         L_ref = self.props.L_ref
         V_ref = self.props.V_ref
         # Assemble global system matrices
-        K0, K1, K11, C0, C1, C11, M0, M1, M2 = self._assemble_global_matrices(fluid_matrices, solid_matrices, block_shear)
+        K0, K1, K11, C0, C1, C11, M0, M1, M2, E4 = self._assemble_global_matrices(fluid_matrices, solid_matrices, block_shear)
         # Add springs stiffness contribution to K0 if the system is coupled (only for the solid DOFs)
         if is_coupled:
             K0 += bcs.K_spring
