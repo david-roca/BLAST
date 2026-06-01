@@ -141,6 +141,13 @@ class StabilitySolver:
         # Assemble global system matrices
         K0, K1, K11, C0, C1, C11, M0, M1, M2 = self._assemble_global_matrices(fluid_matrices, solid_matrices, block_shear)
         # Add springs stiffness contribution to K0 if the system is coupled (only for the solid DOFs)
+        import matplotlib.pyplot as plt
+        # 2. Direct Debug Plotting Block
+        matrices = {
+            "K0 (+ Springs)": K0, "K1": K1, "K11": K11,
+            "C0": C0,             "C1": C1, "C11": C11,
+            "M0": M0,             "M1": M1, "M2": M2
+        }
         if is_coupled:
             K0 += bcs.K_spring
         # Build scaling matrices
@@ -248,7 +255,7 @@ class StabilitySolver:
         # Reaction forces vector
         forces = Kt @ eigvecs + Ct @ (eigvecs * (-1j * eigvals[None, :])) - Mt @ (eigvecs * eigvals[None, :]**2) - Tt @ (eigvecs * eigvals[None, :]**4)
         return eigvals, eigvecs, forces
-    
+
 #==============================================================================
 # Generalized eigenvalue solver for polynomial eigenvalue problems via linearization
 #==============================================================================
@@ -318,3 +325,202 @@ def neigs(A_list: list[sp.spmatrix], k: int, sigma: complex) -> tuple[np.ndarray
     # Extract only the physical DOFs (first n_dof rows of the eigenvectors)
     eigvecs = Y[:n_dof, :]
     return eigvals, eigvecs
+
+class CompliantSolver(StabilitySolver):
+    def __init__(self, dofs: FluidDofHandler | CoupledDofHandler, properties: FluidProperties, compliant_props):
+        # Initialize the parent class (StabilitySolver)
+        super().__init__(dofs, properties)
+        # Store your specific compliant property variables
+        self.compliant_props = compliant_props 
+        
+    def solve_compliant_temporal(self, input_k: float, bcs: FluidBoundaryConditions | FSIBoundaryConditions, 
+                        fluid_matrices: FluidMatrices, solid_matrices: dict[str, SolidMatrices] = None, 
+                        block_shear: bool = False, target_w: float = 0.0, n_modes: int = 10):
+        """Extracts raw matrices from the parent StabilitySolver, modifies them for compliant walls, and solves the system"""
+        # Extract the raw, globally assembled matrices from StabilitySolver
+        K0, K1, K11, C0, C1, C11, M0, M1, M2 = self._assemble_global_matrices(
+            fluid_matrices, solid_matrices, block_shear)
+        # Extract compliant wall physical constants
+        K = self.compliant_props.get('K') #* ((self.props.rho * (self.props.mu/self.props.rho)**2) / self.props.L_ref**3)
+        B = self.compliant_props.get('B') #* (self.props.rho * self.props.L_ref * (self.props.mu/self.props.rho)**2)
+        m = self.compliant_props.get('m') #* (self.props.rho * self.props.L_ref)
+        # Build scaling matrices
+        Q, F, gamma = self._build_scaling_matrices(K0_global=K0)
+        # Extend matrices including compliant wall nodes
+        K0 = sp.bmat([
+            [K/self.props.Re**2, None, None],
+            [None, K0, None],
+            [None, None, K/self.props.Re**2]
+        ], format='csc')
+        K4 = sp.bmat([
+            [B/self.props.Re**2, None, None],
+            [None, sp.csc_matrix(K11.shape), None], 
+            [None, None, B/self.props.Re**2]
+        ], format='csc')
+        M2 = sp.bmat([
+            [m, None, None],
+            [None, M2, None],
+            [None, None, m]
+        ], format='csc')
+        # Add the additional element in the other matrices
+        mat_dict = {'K1': K1, 'K11': K11, 'C0': C0, 'C1': C1, 'C11': C11, 'M0': M0, 'M1': M1}
+        for name, mat in mat_dict.items():
+            mat_dict[name] = sp.bmat([
+                [0, None, None],
+                [None, mat, None],
+                [None, None, 0]
+            ], format='csc')
+            # Unpack them back into the original variables
+            K1  = mat_dict['K1']
+            K11 = mat_dict['K11']
+            C0  = mat_dict['C0']
+            C1  = mat_dict['C1']
+            C11 = mat_dict['C11']
+            M0  = mat_dict['M0']
+            M1  = mat_dict['M1']
+        # Get non-dimensionalized target wave freq. w
+        w = target_w * self.props.L_ref / self.props.V_ref
+        # Auxiliary matrices
+        Kt = K0 + 1j * input_k * K1 + input_k**2 * K11 + input_k**4 * K4
+        Ct = C0 + 1j * input_k * C1 + input_k**2 * C11
+        Mt = M0 + 1j * input_k * M1
+        Tt = M2
+        # Boundary conditions matrices
+        It0  = Q @ bcs.P  
+        It1  = sp.csc_matrix((self.dofs.n_dofs, bcs.P.shape[1]))
+        It0T = bcs.P.T @ F
+        # To modify the boundary conditions matrices is necessary include the compliant wall nodes starting by vertical displacement term
+        # ===========
+        # Modify It0 
+        # ===========
+        # Add I_eta_h=1 at n,n (increasing the shape of the matrix 1 unit)
+        It0C = sp.bmat([
+            [self.props.L_ref, None, None],
+            [None, It0, None],
+            [None, None,self.props.L_ref]
+        ], format='csc')
+        # I did modifications using list of list compressed matrices
+        It0C_lil = It0C.tolil()
+        # Lower wall coupling
+        # Get base velocidy profile
+        dV0_dy = 2 # self.props.get_base_flow(0.0)
+        dVh_dy = -2 #-1 * dV0_dy
+        # 
+        It0C_lil[self.dofs.v_dofs_fix[0] + 1, 0] = -dV0_dy * self.props.L_ref  # +1 because the elements were moving due to the addition of eta nodes
+        It0C_lil[self.dofs.v_dofs_fix[-2] + 1, It0C_lil.shape[1] - 1] = -dVh_dy * self.props.L_ref
+        It0C = It0C_lil.tocsc()
+        # ===========
+        # Modify It1 
+        # ===========
+        It1C = sp.bmat([
+            [0, None, None],
+            [None, It1, None],
+            [None, None, 0]
+        ], format='csc')
+        It1C_lil = It1C.tolil()
+        # Lower wall coupling (Column 0)
+        It1C_lil[self.dofs.v_dofs_fix[1] + 1, 0] = self.props.L_ref
+        It1C_lil[self.dofs.v_dofs_fix[-1]+1, It1C_lil.shape[1]-1] = self.props.L_ref
+        It1C = It1C_lil.tocsc()
+        # ===========
+        # Modify It0T
+        # ===========
+        eta_wall_scale = self.S_red / (self.props.rho * self.props.V_ref**2 * self.props.L_ref**2)
+        It0TC = sp.bmat([
+            [eta_wall_scale, None, None],
+            [None, It0T, None],
+            [None, None, eta_wall_scale]
+        ], format='csc')
+        It0TC_lil = It0TC.tolil()
+        It0TC_lil[0, self.dofs.v_dofs_fix[1] + 1] = eta_wall_scale
+        It0TC_lil[It0C_lil.shape[1]-1, self.dofs.v_dofs_fix[-1]+1] = eta_wall_scale
+        It0TC = It0TC_lil.tocsc()
+        # Linearized system matrices
+        #   (Ht * [ Kt - iw * Ct - w^2 * Mt - w^4 * Tt] * (It0 - iw * It1)) * {x} = {0} 
+        # or
+        #   (Ht * [ Kt * It0 - lambda * (V_ref / L_ref) * (Ct * It0 + Kt * It1) + lambda^2 * (V_ref / L_ref)^2 * (Mt * It0 + Ct * It1) - lambda^3 * (V_ref / L_ref)^3 * Mt * It1 - lambda^4 * (V_ref / L_ref)^4 * Tt * It0 + lambda^5 * (V_ref / L_ref)^5* Tt * It1]) * {x} = 0
+        A_list = [
+            It0TC @ Kt @ It0C,
+           -It0TC @ ((self.props.V_ref / self.props.L_ref) * (Ct @ It0C + Kt @ It1C)),
+            It0TC @ ((self.props.V_ref / self.props.L_ref)**2 * (Mt @ It0C + Ct @ It1C)),  # (add 1/s to get dimension)
+        ]
+        # Solve generalized eigenvalues problem (A_list[0] + lambda * A_list[1] + lambda^2 * A_list[2] + lambda^3 * A_list[3] + lambda^4 * A_list[4] + lambda^5 * A_list[5]) {x} = 0
+        eigvals, eigvecs = neigs(A_list, n_modes, 1j * w)   # eigvals = lambda 
+        # Recover frequency units
+        eigvals = -1j * eigvals * (self.props.V_ref / self.props.L_ref)           # eigvals = w (with units)
+        # Normalize eigenvector
+        eigvecs = It0C @ eigvecs + It1C @ (eigvecs * (-1j * eigvals[None, :]))  # Recover boundary conditions
+        v_dofs = self.dofs.v_dofs.flatten()
+        fact = np.sqrt(np.sum(eigvecs[v_dofs, :].conj() * (C0[v_dofs, :][:, v_dofs] @ eigvecs[v_dofs, :]), axis=0))
+        eigvecs = eigvecs / fact[None, :]
+        # Reaction forces vector
+        forces = Kt @ eigvecs + Ct @ (eigvecs * (-1j * eigvals[None, :])) - Mt @ (eigvecs * eigvals[None, :]**2) - Tt @ (eigvecs * eigvals[None, :]**4)
+        return eigvals, eigvecs, forces
+
+def neigs(A_list: list[sp.spmatrix], k: int, sigma: complex) -> tuple[np.ndarray, np.ndarray]:
+    """Solves the polynomial eigenvalue problem via linearization:      
+            [A_0 + lambda*A_1 + lambda^2*A_2 + ...] * {x} = 0
+    """
+    # Create a local copy so we don't accidentally mutate the list in the caller function
+    A_list = A_list.copy()
+    # Dynamically truncate A_list to remove trailing zero-matrices
+    while len(A_list) > 2 and A_list[-1].nnz == 0:
+        A_list.pop()
+    # Get the number of primitive DOFs and the degree of the polynomial eigenvalue problem
+    n_dof = A_list[0].shape[0]
+    deg = len(A_list)
+    if deg == 2:
+        # Standard generalized problem: A1 + lambda*A2 = 0 => A1 x = lambda (-A2) x
+        A =  A_list[0]
+        B = -A_list[1]
+    else:
+        # Polynomial Eigenvalue Problem Linearization (building the companion matrices block by block)
+        A_blocks = [[None for _ in range(deg - 1)] for _ in range(deg - 1)]
+        B_blocks = [[None for _ in range(deg - 1)] for _ in range(deg - 1)]
+        I = sp.eye(n_dof, format='csc')
+        # First row block: 
+        # A[0,0] = A_0.   B[0, j] = -A_{j+1}
+        A_blocks[0][0] = A_list[0]
+        for j in range(deg - 1):
+            B_blocks[0][j] = -A_list[j + 1]
+        # Remaining shift blocks: Y_j = lambda * Y_{j-1}
+        # A[j, j] = I.  B[j, j-1] = I
+        for j in range(1, deg - 1):
+            A_blocks[j][j]     = I
+            B_blocks[j][j - 1] = I                
+        # Combine the blocks 
+        A = sp.bmat(A_blocks, format='csc')
+        B = sp.bmat(B_blocks, format='csc')
+    # Since B is not HPD (Hermite positive-definite) and the problem might be ill-conditioned, first we factorize the shift-invert matrix: C = A - sigma * B with UMFPACK
+    print("Factorizing shift-invert matrix with UMFPACK... ", end="", flush=True)
+    t0 = time.perf_counter()
+    C = (A - sigma * B).tocsc()
+    solve_C = factorized(C)
+    t1 = time.perf_counter()
+    print(f"Done! ({t1 - t0:.3f} sec). ", end="", flush=True)
+    # Create a custom LinearOperator that ARPACK will use for the inversion step
+    n = A.shape[0]
+    def matvec_T(x):
+        return solve_C(B @ x)
+    OP = LinearOperator(
+        shape=(n, n),
+        matvec=matvec_T,
+        dtype=C.dtype
+    )
+    # Solve using scipy's shift-invert Arnoldi algorithm (ARPACK)
+    print(f"Solving eigenvalue problem (size: {A.shape[0]}, target: {sigma:.4g})... ", end="", flush=True)
+    t2 = time.perf_counter()
+    nu, Y = eigs(OP, k=k, which='LM') # Optional values: ncv=max(2 * k + 1, 50), tol=1e-12
+    t3 = time.perf_counter()
+    print(f"Done! ({t3 - t2:.3f} sec).")
+    # Transform eigenvalues back to physical space
+    eigvals = sigma + (1.0 / nu)
+    # Sort by proximity to sigma 
+    dist = np.abs(eigvals - sigma)**2
+    sort_idx = np.argsort(dist)
+    eigvals = eigvals[sort_idx]
+    Y = Y[:, sort_idx]
+    # Extract only the physical DOFs (first n_dof rows of the eigenvectors)
+    eigvecs = Y[:n_dof, :]
+    return eigvals, eigvecs
+
