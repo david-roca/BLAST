@@ -106,18 +106,18 @@ sbcs = {}
 for solid_domain, config in sconfig.items():
     sbcs[solid_domain] = SolidBoundaryConditions(dofs=sdofs[solid_domain], config=config.boundaries)
 fbcs = FluidBoundaryConditions(dofs=fdofs)
-cbcs = FSIBoundaryConditions(dofs=cdofs, solid_bcs=sbcs, fluid_bcs=fbcs)
+cbcs = FSIBoundaryConditions(dofs=cdofs, solid_bcs=sbcs, fluid_bcs=fbcs, base_flow_fun=fprop.get_base_flow)
 
 # Solve fluid-only system
-fslv = StabilitySolver(fdofs, fprop)
+fslv = StabilitySolver(fprop, fdofs, bcs=fbcs, fluid_matrices=fmat)
 w_input = 0.25 * fprop.V_ref / fprop.L_ref
-k_sp, vec_sp, f_sp = fslv.solve_spatial(w_input, fbcs, fmat, target_k=(1.0/fprop.L_ref))
+k_sp, vec_sp, f_sp = fslv.solve_spatial(w_input, target_wavenumber=(1.0/fprop.L_ref))
 print(k_sp * fprop.L_ref)
 
 # Solve coupled FSI system
-cslv = StabilitySolver(cdofs, fprop)
+cslv = StabilitySolver(fprop, cdofs, bcs=cbcs, fluid_matrices=fmat, solid_matrices=smat, block_shear=True)
 w_input = 0.25 * fprop.V_ref / fprop.L_ref
-k_sp_c, vec_sp_c, f_sp_c = cslv.solve_spatial(w_input, cbcs, fmat, solid_matrices=smat, target_k=(1.0/fprop.L_ref))
+k_sp_c, vec_sp_c, f_sp_c = cslv.solve_spatial(w_input, target_wavenumber=(1.0/fprop.L_ref))
 print(k_sp_c * fprop.L_ref)
 
 plt.show()

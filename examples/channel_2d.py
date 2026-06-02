@@ -67,9 +67,9 @@ fmat = FluidMatrices(element=felem, dofs=fdofs, properties=fprop).assemble()
 fbcs = FluidBoundaryConditions(dofs=fdofs)
 
 # Solve system
-fslv = StabilitySolver(fdofs, fprop)
+fslv = StabilitySolver(fprop, fdofs, bcs=fbcs, fluid_matrices=fmat)
 w_input = 0.25 * fprop.V_ref / fprop.L_ref
-k_sp, vec_sp, f_sp = fslv.solve_spatial(w_input, fbcs, fmat, target_k=(1.0/fprop.L_ref))
+k_sp, vec_sp, f_sp = fslv.solve_spatial(w_input, target_wavenumber=(1.0/fprop.L_ref))
 print(k_sp * fprop.L_ref)
 
 # Show plots

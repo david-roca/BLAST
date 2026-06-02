@@ -2,7 +2,7 @@ from dataclasses import dataclass, field
 from abc import ABC, abstractmethod
 import numpy as np
 from fem.mesh import Mesh
-from fem.physics import SolidProperties, MetamaterialProperties
+from fem.physics import SolidProperties, MetamaterialProperties, PlateProperties
 
 #======================================================================
 # Base DOF handler class
@@ -82,9 +82,9 @@ class DofHandler(ABC):
 @dataclass
 class SolidDofHandler(DofHandler):
     """DOF handler for solid meshes. It assigns DOFs to displacement variables assuming a standard nodal formulation."""
-    materials: dict[int, SolidProperties | MetamaterialProperties]
+    materials: dict[int, SolidProperties | MetamaterialProperties | PlateProperties]
     # These will be computed automatically
-    u_dofs: np.ndarray = field(init=False) # Displacement DOFs (all nodes have them)
+    u_dofs: np.ndarray = field(init=False) # Displacement DOFs (all nodes have them) | For plates DOF 0 is rotation and DOF 1 is displacement
     q_dofs: dict[int, np.ndarray] = field(init=False) # Internal resonators modal amplitudes DOFs
 
     # Compute solid DOFs

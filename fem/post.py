@@ -48,7 +48,7 @@ def plot_mode_shapes_1d(eigvecs: np.ndarray, eigvals: np.ndarray, mode_idx: int,
     - y_coords_solid: The y-coordinates for the solid nodes
     """
     # Check is it is a coupled system
-    is_coupled = isinstance(dofs, CoupledDofHandler) 
+    is_coupled = isinstance(dofs, CoupledDofHandler) and y_coords_solid is not None 
     # Extract the single complex eigenvector for the chosen mode
     mode = eigvecs[:, mode_idx]
     # ---------------------------------------------------------
