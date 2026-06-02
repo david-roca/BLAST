@@ -13,7 +13,7 @@ from fem.solver import CompliantSolver
 k_sp_c_lst=[]
 k_sp_lst=[]
 
-Relst = np.linspace(6000,1e4,50)
+Relst = np.linspace(4000,1.5e4,50)
 klst = np.linspace(0.6,1.0,50)
 contour_stability = np.zeros((len(klst), len(Relst)),dtype=complex)
 
