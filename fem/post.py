@@ -93,7 +93,7 @@ def plot_mode_shapes_1d(eigvecs: np.ndarray, eigvals: np.ndarray, mode_idx: int,
     axs[1].grid(True, linestyle=':', alpha=0.7)
     # Subplot 3: Fluid Pressure (p)
     axs[2].plot(np.real(phi_p), y_coords_fluid[::2], **real_style)
-    axs[2].plot(np.abs(phi_p),  y_coords_fluid[::2], **amp_style)
+    #axs[2].plot(np.abs(phi_p),  y_coords_fluid[::2], **amp_style)
     axs[2].set_title('Pressure ($p$)')
     axs[2].set_xlabel('Pressure')
     axs[2].grid(True, linestyle=':', alpha=0.7)

@@ -137,7 +137,7 @@ class StabilitySolver:
         forces = np.zeros_like(eigvecs, dtype=complex)
         for t_order, x_order, z_order in self.indices:
             degree = x_order + z_order
-            spatial_scale = (1 / L_ref)**degree * np.cos(input_theta)**x_order * np.sin(input_theta)**z_order
+            spatial_scale = np.cos(input_theta)**x_order * np.sin(input_theta)**z_order
             if degree % 2 == 1: # Odd degree
                 spatial_scale *= 1j
             forces += ((-1j * input_frequency)**t_order * spatial_scale * self._A[(t_order, x_order, z_order)]) @ (eigvecs * (eigvals[None, :]**degree))
