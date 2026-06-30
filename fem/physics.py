@@ -14,7 +14,7 @@ class SolidProperties:
     rho: float      # Density
     C: np.ndarray   # Constitutive tensor (1x1 for 1D, 3x3 for 2D, 6x6 for 3D)
     # Damping properties
-    damping_coeff: float | None = None # Damping coefficient (for structural dynamics, optional)
+    damping_coeff: float | None = None # Viscous damping coefficient (for structural dynamics, optional)
     loss_factor: float | None = None   # Loss factor coefficient (for structural dynamics, optional)
     
     def __post_init__(self):
@@ -159,6 +159,51 @@ class MetamaterialProperties(SolidProperties):
         Z_inv = self._get_dynamic_impedance_inverse(omega)
         D_eff = -1j * omega**3 * self.D_tensor @ Z_inv @ self.S_tensor.T
         return D_eff
+
+#==============================================================================
+# Plate properties class
+#==============================================================================
+@dataclass
+class PlateProperties:
+    """
+    Class to hold properties for a dimensionally reduced spring-backed plate or membrane. Governing equation:
+        [m dt^2 + K_eff - div(T_eff nabla) + nabla^2 (B_eff nabla^2)] u = f
+    where:
+        K_eff = K(1 + j loss_factor_k + damping_k dt)
+        T_eff = T(1 + j loss_factor_t + damping_t dt)
+        B_eff = B(1 + j loss_factor_b + damping_b dt) 
+    """
+    # Mass parameters
+    m: float        # Distributed mass (kg/m^2)
+    # Stiffness parameters
+    K: float = 0.0  # Foundation spring stiffness (N/m^3), optional
+    T: float = 0.0  # Pre-stress membrane tension (N/m), optional
+    B: float = 0.0  # Flexural bending stiffness (N*m), optional
+    # Damping parameters
+    damping_coeff_k: float | None = None # Viscous damping coefficient for springs (s), optional
+    damping_coeff_t: float | None = None # Viscous damping coefficient for tension (s), optional
+    damping_coeff_b: float | None = None # Viscous damping coefficient for bending (s), optional
+    loss_factor_k: float | None = None  # Loss factor for springs (dimensionless), optional
+    loss_factor_t: float | None = None  # Loss factor for tension (dimensionless), optional
+    loss_factor_b: float | None = None  # Loss factor for bending (dimensionless), optional
+    
+    def __post_init__(self):
+        if self.K == 0 and self.T == 0 and self.B == 0:
+            raise ValueError("At least one stiffness parameter (K, T, or B) must be non-zero.")
+    
+    @classmethod
+    def from_material(
+        cls,
+        rho: float,
+        E: float = 0.0,
+        nu: float = 0.3,
+        thickness: float = 1.0,
+        **kwargs # Additional parameters for the PlateProperties constructor (e.g., damping parameters)
+    ):
+        """Class method to create a PlateProperties instance from material and geometric properties."""
+        m = rho * thickness
+        B = E * thickness**3 / (12.0 * (1.0 - nu**2))
+        return cls(m=m, B=B, **kwargs)
 
 #==============================================================================
 # Fluid properties class

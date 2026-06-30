@@ -1,6 +1,22 @@
 import numpy as np
 from dataclasses import dataclass, field
 
+# Jacobian computation
+def get_jacobian(dNl_dn: np.ndarray, w_gauss: np.ndarray, x_elem: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Compute the Jacobian determinant and inverse for a given element geometry."""
+    # Jacobian matrix -> shape: (n_elems, n_ref_dim, n_phys_dim)
+    # g = gauss_pt | i = phys_dim | j = ref_dim | e = elem | n = nodes
+    J = np.einsum('gjn, eni -> geji', dNl_dn, x_elem)
+    if J.shape[2] == J.shape[3]: # Square Jacobian (e.g., 2D elements)
+        # Determinant and inverse
+        detJ = np.linalg.det(J) # shape: (n_gauss, n_elems,)
+        invJ = np.linalg.inv(J) # shape: (n_gauss, n_elems, n_phys_dim, n_ref_dim)
+    else: # Rectangular Jacobian (e.g., 1D elements in 2D/3D space)
+        raise NotImplementedError("Rectangular Jacobian computation is not implemented yet.")
+    # Differential volume
+    dV = detJ * w_gauss[:, None]
+    return dV, invJ
+
 #==============================================================================
 # 2-NODED LINEAR ELEMENT
 #==============================================================================
@@ -12,7 +28,7 @@ class ElementL2:
     x_gauss: np.ndarray = field(init=False)
     w_gauss: np.ndarray = field(init=False)
     # Shape functions at each Gauss point: shape (ngauss, nnodes)
-    Nl: np.ndarray = field(init=False)      # Linear (2 nodes)
+    Nl: np.ndarray = field(init=False)
     # Derivatives w.r.t reference coordinates: shape (ngauss, ndim, nnodes)
     dNl_dn: np.ndarray = field(init=False)  
 
@@ -43,6 +59,13 @@ class ElementL2:
     def dN_dn(self) -> np.ndarray:
         """Return the shape function derivatives at Gauss points."""
         return self.dNl_dn
+    
+    # Return shape function derivatives w.r.t physical coordinates (ngauss, nelems, ndim, nnodes)
+    def dN_dx(self, x_elem: np.ndarray = None, invJ: np.ndarray = None) -> np.ndarray:
+        """Return the shape function derivatives w.r.t physical coordinates at Gauss points."""
+        if invJ is None:
+            _, invJ = get_jacobian(self.dNl_dn, self.w_gauss, x_elem)
+        return np.einsum('gjn, geji -> gein', self.dNl_dn, invJ)
 
 #==============================================================================
 # 3-NODED QUADRATIC ELEMENT
@@ -52,7 +75,7 @@ class ElementL2:
 class ElementL3(ElementL2):
     """3-noded quadratic line element. It is used for 1D problems or as edge elements in 2D/3D meshes."""
     # Shape functions at each Gauss point: shape (ngauss, nnodes)
-    Nq: np.ndarray = field(init=False)      # Quadratic (3 nodes)
+    Nq: np.ndarray = field(init=False)
     # Derivatives w.r.t reference coordinates: shape (ngauss, ndim, nnodes)
     dNq_dn: np.ndarray = field(init=False)  
 
@@ -83,6 +106,86 @@ class ElementL3(ElementL2):
     def dN_dn(self) -> np.ndarray:
         """Return the shape function derivatives at Gauss points."""
         return self.dNq_dn
+
+    # Return shape function derivatives w.r.t physical coordinates (ngauss, nelems, ndim, nnodes)
+    def dN_dx(self, x_elem: np.ndarray = None, invJ: np.ndarray = None) -> np.ndarray:
+        """Return the shape function derivatives w.r.t physical coordinates at Gauss points."""
+        if invJ is None:
+            _, invJ = get_jacobian(self.dNl_dn, self.w_gauss, x_elem)
+        return np.einsum('gjn, geji -> gein', self.dNq_dn, invJ)
+    
+#==============================================================================
+# 2-NODED CUBIC HERMITE ELEMENT
+#==============================================================================
+# (1)-----------(2)
+# DOFs per node: [slope, displacement]
+class ElementL2H(ElementL2):
+    """2-noded cubic Hermite line element. It is used for 1D problems or as edge elements in 2D/3D meshes. It has C1 continuity and therefore it is suitable for beam and plate problems."""
+    # Shape functions at each Gauss point: shape (ngauss, 2 * nnodes)
+    Nh: np.ndarray = field(init=False)      
+    # Derivatives w.r.t reference coordinates: shape (ngauss, ndim, 2 * nnodes)
+    dNh_dn: np.ndarray = field(init=False)  
+    # Second derivatives w.r.t reference coordinates: shape (ngauss, ndim, 2 * nnodes)
+    d2Nh_dn2: np.ndarray = field(init=False)  
+    
+    def __post_init__(self):
+        super().__post_init__()
+        # Initialize variables
+        n_dim = 1
+        x_1d = self.x_gauss
+        # Get cubic Hermite shape functions evaluated at Gauss points 
+        self.Nh = np.zeros((self.n_gauss, 4))
+        self.Nh[:, 0] =  0.25 * (1.0 - x_1d)**2 * (1.0 + x_1d)
+        self.Nh[:, 1] =  0.25 * (1.0 - x_1d)**2 * (2.0 + x_1d)
+        self.Nh[:, 2] = -0.25 * (1.0 + x_1d)**2 * (1.0 - x_1d)
+        self.Nh[:, 3] =  0.25 * (1.0 + x_1d)**2 * (2.0 - x_1d)
+        # Get cubic Hermite derivatives evaluated at Gauss points
+        self.dNh_dn = np.zeros((self.n_gauss, n_dim, 4))
+        self.dNh_dn[:, 0, 0] =  0.25 * (3.0 * x_1d**2 - 2.0 * x_1d - 1.0)
+        self.dNh_dn[:, 0, 1] = -0.75 * (1.0 - x_1d**2)
+        self.dNh_dn[:, 0, 2] =  0.25 * (3.0 * x_1d**2 + 2.0 * x_1d - 1.0)
+        self.dNh_dn[:, 0, 3] =  0.75 * (1.0 - x_1d**2)
+        # Get cubic Hermite second derivatives evaluated at Gauss points
+        self.d2Nh_dn2 = np.zeros((self.n_gauss, n_dim, 4))
+        self.d2Nh_dn2[:, 0, 0] =  0.5 * (3.0 * x_1d - 1.0)
+        self.d2Nh_dn2[:, 0, 1] =  1.5 * x_1d
+        self.d2Nh_dn2[:, 0, 2] =  0.5 * (3.0 * x_1d + 1.0)
+        self.d2Nh_dn2[:, 0, 3] = -1.5 * x_1d
+    
+    # Return scaling array
+    def scaling(self, x_elem: np.ndarray) -> np.ndarray:
+        """Return the scaling array for the derivatives DOFs."""
+        # Compute the Jacobian at element vertice nodes
+        Jn = -0.5 * x_elem[:, 0] + 0.5 * x_elem[:, 1]
+        scale_arr = np.ones((x_elem.shape[0], 4))
+        scale_arr[:, 0] = Jn # Scale derivatives DOFs by Jacobian at first nodes
+        scale_arr[:, 2] = Jn # Scale derivatives DOFs by Jacobian at second nodes
+        return scale_arr
+    
+    # Return shape function with scaling (ngauss, nelems, ndim, nnodes)
+    def N(self, x_elem: np.ndarray = None, scale_arr: np.ndarray = None) -> np.ndarray:
+        """Return the shape function with scaling at Gauss points."""
+        if scale_arr is None:
+            scale_arr = self.scaling(x_elem)
+        return np.einsum('gn, en -> gen', self.Nh, scale_arr)
+
+    # Return shape function derivatives w.r.t physical coordinates (ngauss, nelems, ndim, nnodes)
+    def dN_dx(self, x_elem: np.ndarray = None, invJ: np.ndarray = None, scale_arr: np.ndarray = None) -> np.ndarray:
+        """Return the shape function derivatives w.r.t physical coordinates at Gauss points."""
+        if invJ is None:
+            _, invJ = get_jacobian(self.dNl_dn, self.w_gauss, x_elem)
+        if scale_arr is None:
+            scale_arr = self.scaling(x_elem)
+        return np.einsum('gjn, en, geji -> gein', self.dNh_dn, scale_arr, invJ)
+
+    # Return shape function second derivatives w.r.t physical coordinates (ngauss, nelems, ndim, nnodes)
+    def d2N_dx2(self, x_elem: np.ndarray = None, invJ: np.ndarray = None, scale_arr: np.ndarray = None) -> np.ndarray:
+        """Return the shape function second derivatives w.r.t physical coordinates at Gauss points."""
+        if invJ is None:
+            _, invJ = get_jacobian(self.dNl_dn, self.w_gauss, x_elem)
+        if scale_arr is None:
+            scale_arr = self.scaling(x_elem)
+        return np.einsum('gjn, en, geji -> gein', self.d2Nh_dn2, scale_arr, invJ ** 2)
 
 #==============================================================================
 # 4-NODED QUADRILATERAL BILINEAR ELEMENT
@@ -144,6 +247,13 @@ class ElementQ4:
     def dN_dn(self) -> np.ndarray:
         """Return the shape function derivatives at Gauss points."""
         return self.dNl_dn
+    
+    # Return shape function derivatives w.r.t physical coordinates (ngauss, nelems, ndim, nnodes)
+    def dN_dx(self, x_elem: np.ndarray = None, invJ: np.ndarray = None) -> np.ndarray:
+        """Return the shape function derivatives w.r.t physical coordinates at Gauss points."""
+        if invJ is None:
+            _, invJ = get_jacobian(self.dNl_dn, self.w_gauss, x_elem)
+        return np.einsum('gjn, geji -> gein', self.dNl_dn, invJ)
     
 #==============================================================================
 # 9-NODED QUADRILATERAL BIQUADRATIC ELEMENT
@@ -212,3 +322,10 @@ class ElementQ9(ElementQ4):
     def dN_dn(self) -> np.ndarray:
         """Return the shape function derivatives at Gauss points."""
         return self.dNq_dn
+    
+    # Return shape function derivatives w.r.t physical coordinates (ngauss, nelems, ndim, nnodes)
+    def dN_dx(self, x_elem: np.ndarray = None, invJ: np.ndarray = None) -> np.ndarray:
+        """Return the shape function derivatives w.r.t physical coordinates at Gauss points."""
+        if invJ is None:
+            _, invJ = get_jacobian(self.dNl_dn, self.w_gauss, x_elem)
+        return np.einsum('gjn, geji -> gein', self.dNq_dn, invJ)

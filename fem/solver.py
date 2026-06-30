@@ -11,7 +11,8 @@ from fem.bcs import FluidBoundaryConditions, FSIBoundaryConditions
 # Stability solver class definition
 #==============================================================================
 class StabilitySolver:
-    def __init__(self, dofs: FluidDofHandler | CoupledDofHandler, properties: FluidProperties):
+    def __init__(self, properties: FluidProperties, dofs: FluidDofHandler | CoupledDofHandler, bcs: FluidBoundaryConditions | FSIBoundaryConditions, 
+                 fluid_matrices: FluidMatrices, solid_matrices: dict[str, SolidMatrices] = None, block_shear: bool = False):
         # Core variables
         self.dofs = dofs
         self.props = properties
@@ -23,6 +24,49 @@ class StabilitySolver:
             self.S_red = self.props.L_ref     # Span Z-length
         else:
             self.S_red = 1.0
+        # Build global system matrices
+        if solid_matrices is not None:
+            # Set to track all unique keys
+            self.indices = set()  
+            # Collect all system matrices            
+            system_matrices = {key: fluid_matrices if key == "fluid" else solid_matrices[key] for key in self.dofs.offsets.keys()}
+            # Initialize block matrices for each order
+            blocks = {}
+            for i, key in enumerate(self.dofs.offsets.keys()): # Loop over all system domains preserving the correct order
+                for order in system_matrices[key].indices: # Loop over all matrices orders for current domain
+                    if order not in blocks: # If it is the first time we encounter this order, initialize all block matrices for this order as zero sparse matrices of the correct shape
+                        blocks[order] = [sp.csc_matrix((system_matrices[k].dofs.n_dofs, system_matrices[k].dofs.n_dofs)) for k in self.dofs.offsets.keys()] 
+                        self.indices.add(order) # Add the order to the set of unique keys
+                    # Now populate the corresponding block matrix list component
+                    t_order, x_order, z_order = order
+                    if key != "fluid" and (x_order > 0 or z_order > 0) and block_shear: # If the current domain is a solid domain and the current matrix corresponds to a shear term (derivative in x or z), we skip it if block_shear is True
+                        continue
+                    blocks[order][i] = system_matrices[key].A(t_order, x_order, z_order)
+            # Assemble the global system matrices for each order
+            self._A = {order: sp.block_diag(blocks[order], format='csc') for order in self.indices}
+            # Add the effect of the boundary springs
+            self._A[(0, 0, 0)] += bcs.K_spring
+            # Get the boundary conditions matrices
+            self.P = {(0, 0, 0): bcs.P0, (1, 0, 0): bcs.P1}
+            self.R = bcs.R
+        else:
+            # If the system is fluid-only, we can directly use the fluid matrices without assembling block diagonal matrices
+            self.indices = fluid_matrices.indices
+            self._A = {}
+            for order in self.indices:
+                t_order, x_order, z_order = order
+                self._A[order] = fluid_matrices.A(t_order, x_order, z_order)
+            # Get the boundary conditions matrices
+            self.P = {(0, 0, 0): bcs.P}
+            self.R = bcs.P.T
+        # Get free DOFs
+        self.n_free_dofs = bcs.n_free_dofs
+        self.v_free_dofs = bcs.v_free_dofs
+        self.p_free_dofs = bcs.p_free_dofs
+        self.s_free_dofs = bcs.s_free_dofs if isinstance(bcs, FSIBoundaryConditions) else None
+        # Build scaling matrices
+        self.Q, self.F = self._build_scaling_matrices(K0_global=self._A[(0, 0, 0)]) # We provide the (0, 0, 0) matrix to K0_global to compute a more informed gamma for preconditioning.
+
 
     def _build_scaling_matrices(self, K0_global: sp.spmatrix = None) -> tuple[sp.diags, sp.diags, float]:
         """Builds the non-dimensionalization matrices Q and F."""
@@ -31,230 +75,127 @@ class StabilitySolver:
         L_ref = self.props.L_ref
         rho_ref = self.props.rho
         # Initialize diagonals with ones
-        q_diag = np.ones(self.dofs.n_dofs)
-        f_diag = np.ones(self.dofs.n_dofs)
+        q_diag = np.ones(self.n_free_dofs)
+        f_diag = np.ones(self.n_free_dofs)
         gamma = 1.0 # Default value if no preconditioning is applied
         # Velocity DOFs scaling
-        v_ind = self.dofs.v_dofs.flatten()
-        v_ind = v_ind[v_ind != -1] # Filter out -1 entries (if any)
-        q_diag[v_ind] = V_ref
-        f_diag[v_ind] = self.S_red / (rho_ref * V_ref**2 * L_ref**2)
+        q_diag[self.v_free_dofs] = V_ref
+        f_diag[self.v_free_dofs] = self.S_red / (rho_ref * V_ref**2 * L_ref**2)
         # Pressure DOFs scaling (if they exist in the system)
-        p_ind = self.dofs.p_dofs.flatten()
-        p_ind = p_ind[p_ind != -1] # Filter out -1 entries (if any)
-        if len(p_ind) > 0:
-            q_diag[p_ind] = rho_ref * V_ref**2
-            f_diag[p_ind] = self.S_red / (V_ref * L_ref**2)
-        # Displacement DOFs scaling (if they exist in the system)
-        if isinstance(self.dofs, CoupledDofHandler):
-            u_ind = self.dofs.u_dofs.flatten()
-            u_ind = u_ind[u_ind != -1] # Filter out -1 entries (if any)
-            if len(u_ind) > 0:
+        if len(self.p_free_dofs) > 0:
+            q_diag[self.p_free_dofs] = rho_ref * V_ref**2
+            f_diag[self.p_free_dofs] = self.S_red / (V_ref * L_ref**2)
+        # Solid DOFs scaling (if they exist in the system)
+        if self.s_free_dofs is not None:
+            if len(self.s_free_dofs) > 0:
                 if K0_global is not None: # If the global stiffness matrix is provided, we can compute a more informed gamma for preconditioning the solid DOFs
                     # Gamma is calculated based on the ratio of the fluid/solid stiffness:
-                    k_v_mean = np.mean(K0_global.diagonal()[v_ind])
-                    k_u_mean = np.mean(K0_global.diagonal()[u_ind])
+                    k_v_mean = np.mean(K0_global.diagonal()[self.dofs.v_dofs.flatten()])
+                    k_u_mean = np.mean(K0_global.diagonal()[self.dofs.u_dofs.flatten()])
                     gamma = (V_ref / L_ref) * abs(k_v_mean / (k_u_mean + 1e-15))
-            q_diag[u_ind] = L_ref
-            f_diag[u_ind] = gamma * self.S_red / (rho_ref * V_ref**2 * L_ref**2)
+            q_diag[self.s_free_dofs] = L_ref
+            f_diag[self.s_free_dofs] = gamma * self.S_red / (rho_ref * V_ref**2 * L_ref**2)
         # Build them as diagonal sparse matrices
         Q = sp.diags(q_diag, format='csc')
         F = sp.diags(f_diag, format='csc')
-        return Q, F, gamma
-    
-    def _assemble_global_matrices(self, fluid_matrices: FluidMatrices, solid_matrices: dict[str, SolidMatrices] = None, block_shear: bool = False) -> tuple[sp.spmatrix, sp.spmatrix, sp.spmatrix, sp.spmatrix, sp.spmatrix, sp.spmatrix, sp.spmatrix, sp.spmatrix,]:
-        """Assembles the global system matrices for the coupled FSI problem. Returns the matrices for the following system:
-        [(K0 + ik * K1 + k^2 * K11) - iw * (C0 + ik * C1 + k^2 * C11) - w^2 * (M0 + ik * M1 + w^2 * M2)] * {x} = {f}
-        """
-        if solid_matrices is not None:
-            # Initialize block matrices (None is interpreted as zero blocks by sp.bmat)
-            n_dom = self.dofs.n_dom
-            K0_blocks  = [[None for _ in range(n_dom)] for _ in range(n_dom)]
-            K1_blocks  = [[None for _ in range(n_dom)] for _ in range(n_dom)]
-            K11_blocks = [[None for _ in range(n_dom)] for _ in range(n_dom)]
-            C0_blocks  = [[None for _ in range(n_dom)] for _ in range(n_dom)]
-            C1_blocks  = [[None for _ in range(n_dom)] for _ in range(n_dom)]
-            C11_blocks = [[None for _ in range(n_dom)] for _ in range(n_dom)]
-            M0_blocks  = [[None for _ in range(n_dom)] for _ in range(n_dom)]
-            M1_blocks  = [[None for _ in range(n_dom)] for _ in range(n_dom)]
-            M2_blocks  = [[None for _ in range(n_dom)] for _ in range(n_dom)]
-            for i, dom_key in enumerate(self.dofs.offsets.keys()):
-                if dom_key == "fluid":
-                    # Fluid blocks
-                    n_dofs = self.dofs.fluid_dofs.n_dofs
-                    K0_blocks[i][i]  = fluid_matrices.K0 + fluid_matrices.C0 + fluid_matrices.D0
-                    K1_blocks[i][i]  = fluid_matrices.K1 + fluid_matrices.C1 + fluid_matrices.D1
-                    K11_blocks[i][i] = fluid_matrices.K11
-                    C0_blocks[i][i]  = fluid_matrices.M0
-                    C1_blocks[i][i]  = sp.csc_matrix((n_dofs, n_dofs))
-                    C11_blocks[i][i] = sp.csc_matrix((n_dofs, n_dofs))
-                    M0_blocks[i][i]  = sp.csc_matrix((n_dofs, n_dofs))
-                    M1_blocks[i][i]  = sp.csc_matrix((n_dofs, n_dofs))
-                    M2_blocks[i][i]  = sp.csc_matrix((n_dofs, n_dofs))
-                else:
-                    # Solid blocks
-                    if block_shear: # If block_shear flag is True, 
-                        fact = 0.0
-                    else:
-                        fact = 1.0
-                    K0_blocks[i][i]  = solid_matrices[dom_key].K0
-                    K1_blocks[i][i]  = solid_matrices[dom_key].K1 * fact
-                    K11_blocks[i][i] = solid_matrices[dom_key].K11 * fact
-                    C0_blocks[i][i]  = solid_matrices[dom_key].C0
-                    C1_blocks[i][i]  = solid_matrices[dom_key].C1 * fact
-                    C11_blocks[i][i] = solid_matrices[dom_key].C11 * fact
-                    M0_blocks[i][i]  = solid_matrices[dom_key].M0
-                    M1_blocks[i][i]  = solid_matrices[dom_key].M1 * fact
-                    M2_blocks[i][i]  = solid_matrices[dom_key].M2
-            # Combine the blocks using scipy.sparse.bmat
-            K0  = sp.bmat(K0_blocks,  format='csc')
-            K1  = sp.bmat(K1_blocks,  format='csc')
-            K11 = sp.bmat(K11_blocks, format='csc')
-            C0  = sp.bmat(C0_blocks,  format='csc')
-            C1  = sp.bmat(C1_blocks,  format='csc')
-            C11 = sp.bmat(C11_blocks, format='csc')
-            M0  = sp.bmat(M0_blocks,  format='csc')
-            M1  = sp.bmat(M1_blocks,  format='csc')
-            M2  = sp.bmat(M2_blocks,  format='csc')
-        else:
-            n = self.dofs.n_dofs
-            # Define fluid-only system matrices
-            K0  = fluid_matrices.K0 + fluid_matrices.C0 + fluid_matrices.D0
-            K1  = fluid_matrices.K1 + fluid_matrices.C1 + fluid_matrices.D1
-            K11 = fluid_matrices.K11
-            C0  = fluid_matrices.M0
-            C1  = sp.csc_matrix((n, n))
-            C11 = sp.csc_matrix((n, n))
-            M0  = sp.csc_matrix((n, n))
-            M1  = sp.csc_matrix((n, n))
-            M2  = sp.csc_matrix((n, n))
-        return K0, K1, K11, C0, C1, C11, M0, M1, M2
+        return Q, F
 
-    def solve_spatial(self, input_w: float, bcs: FluidBoundaryConditions | FSIBoundaryConditions, fluid_matrices: FluidMatrices, target_k: float = 0.0, n_modes: int = 10, 
-                      solid_matrices: dict[str, SolidMatrices] = None, block_shear: bool = False) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Solves spatial stability (given frequency, solves for wavenumber)"""
-        # Check if the system is coupled
-        is_coupled = isinstance(self.dofs, CoupledDofHandler)
+    def solve_spatial(self, input_frequency: float, input_theta: float = 0.0, target_wavenumber: float = 1.0, n_modes: int = 10) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """
+        Solves spatial stability (given frequency, solves for wavenumber), where matrices are computed such that the eigenvalue problem has the form:
+            [A_0 + ik A_1 + k^2 A_2 + ik^3 Ax_3 + k^4 Ax_4 + ...] {x} = 0        
+        """
         # Retrieve scaling parameters
         L_ref = self.props.L_ref
-        V_ref = self.props.V_ref
-        # Assemble global system matrices
-        K0, K1, K11, C0, C1, C11, M0, M1, M2 = self._assemble_global_matrices(fluid_matrices, solid_matrices, block_shear)
-        # Add springs stiffness contribution to K0 if the system is coupled (only for the solid DOFs)
-        if is_coupled:
-            K0 += bcs.K_spring
-        # Build scaling matrices
-        Q, F, gamma = self._build_scaling_matrices(K0_global=K0)
         # Get non-dimensionalized target wavenumber
-        k = target_k * L_ref
-        # Auxiliary matrices
-        Ks = K0  - 1j * input_w * C0 - input_w**2 * (M0 + input_w**2 * M2) 
-        Cs = K1  - 1j * input_w * C1 - input_w**2 * M1
-        Ms = K11 - 1j * input_w * C11
+        k = target_wavenumber * L_ref
         # Boundary conditions matrices
-        Is = Q @ bcs.P
-        Hs = bcs.P.T @ F
-        if is_coupled:
-            # Get base flow velocity gradients at the fsi interfaces
-            _ , dU_dy_0 =self.props.get_base_flow(y=0.0)
-            _ , dU_dy_1 =self.props.get_base_flow(y=self.dofs.fluid_dofs.mesh.y_coords[-1])
-            dU_dy_bottom = [dU_dy_0, 0.0]
-            dU_dy_top    = [dU_dy_1, 0.0]
-            # Apply FSI coupling conditions
-            Is = Is - (dU_dy_bottom[0] * L_ref / V_ref) * (Q @ bcs.X0) - (dU_dy_top[0] * L_ref / V_ref) * (Q @ bcs.X1) \
-                    - (dU_dy_bottom[1] * L_ref / V_ref) * (Q @ bcs.Z0) - (dU_dy_top[1] * L_ref / V_ref) * (Q @ bcs.Z1) \
-                    - 1j * (input_w * L_ref / V_ref) * (Q @ bcs.Y)
-            Hs = Hs + gamma * (bcs.Y.T @ F)
-        # Linearized system matrices
-        #   (Hs * [ Ks + ik * Cs + k^2 * Ms ] * Is) * {x} = 0 (k with dimensions)
-        # or
-        #   (Hs * [ Ks + lambda / L_ref * Cs - lambda^2 / L_ref^2 * Ms ] * Is) * {x} = 0
-        A_list = [
-            Hs @ Ks @ Is,
-            (1.0 / L_ref) * (Hs @ Cs @ Is),
-           -(1.0 / L_ref)**2 * (Hs @ Ms @ Is)
-        ]
-        # Solve generalized eigenvalues problem [A_list_[0] + lambda * A_list[1] + lambda^2 * A_list[2]] {x} = 0
-        eigvals, eigvecs = neigs(A_list, n_modes, 1j *k)   # eigvals = lambda
+        Pr = (self.P[(0, 0, 0)] - 1j * input_frequency * self.P.get((1, 0, 0), sp.csc_matrix(self.P[(0, 0, 0)].shape))) @ self.Q 
+        Pl = self.F @ self.R 
+        # Find the maximum order of the polynomial eigenvalue problem
+        max_order = max((x + z for _, x, z in self.indices), default=-1)
+        # Initialize list of Ax matrices for each order (up to the maximum order found in the assembly)
+        Ax = [sp.csc_matrix((self.n_free_dofs, self.n_free_dofs), dtype=complex) for _ in range(max_order + 1)] 
+        # Populate list of Ax matrices
+        # [Ax[0] + k * Ax[1] + k^2 * Ax[2] + ...] {x} = {0} (Note: imaginary numbers are included in the Ax matrices so that the eigenvalues are directly the wavenumbers)
+        for t_order, x_order, z_order in self.indices:
+            degree = x_order + z_order
+            spatial_scale = (1 / L_ref)**degree * np.cos(input_theta)**x_order * np.sin(input_theta)**z_order
+            if degree % 2 == 1: # Odd degree
+                spatial_scale *= 1j
+            Ax[degree] += (Pl @ ((-1j * input_frequency)**t_order * spatial_scale * self._A[(t_order, x_order, z_order)]) @ Pr)
+        # Solve generalized eigenvalues problem
+        eigvals, eigvecs = neigs(Ax, n_modes, k)   # eigvals = lambda
         # Recover wavenumber units
-        eigvals = -1j * eigvals * (1.0 / L_ref)             # eigvals = k (with units)
+        eigvals = eigvals * (1.0 / L_ref)          # eigvals = k (with units)
         # Normalize eigenvector
-        eigvecs = Is @ eigvecs # Recover boundary conditions (we give them full units but they will be normalized out in the end)
+        eigvecs = Pr @ eigvecs # Recover boundary conditions (we give them full units but they will be normalized out in the end)
         v_dofs = self.dofs.v_dofs.flatten()
-        fact = np.sqrt(np.sum(eigvecs[v_dofs, :].conj() * (C0[v_dofs, :][:, v_dofs] @ eigvecs[v_dofs, :]), axis=0))
+        fact = np.sqrt(np.sum(eigvecs[v_dofs, :].conj() * (self._A[(1, 0, 0)][v_dofs, :][:, v_dofs] @ eigvecs[v_dofs, :]), axis=0))
         eigvecs = eigvecs / fact[None, :]
         # Reaction forces vector
-        forces = Ks @ eigvecs + Cs @ (eigvecs * (1j * eigvals[None, :])) + Ms @ (eigvecs * eigvals[None, :]**2)
+        forces = np.zeros_like(eigvecs, dtype=complex)
+        for t_order, x_order, z_order in self.indices:
+            degree = x_order + z_order
+            spatial_scale = np.cos(input_theta)**x_order * np.sin(input_theta)**z_order
+            if degree % 2 == 1: # Odd degree
+                spatial_scale *= 1j
+            forces += ((-1j * input_frequency)**t_order * spatial_scale * self._A[(t_order, x_order, z_order)]) @ (eigvecs * (eigvals[None, :]**degree))
         return eigvals, eigvecs, forces
     
-    def solve_temporal(self, input_k: float, bcs: FluidBoundaryConditions | FSIBoundaryConditions, fluid_matrices: FluidMatrices, target_w: float = 0.0, n_modes: int = 10, 
-                      solid_matrices: dict[str, SolidMatrices] = None, block_shear: bool = False) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Solves temporal stability (given wavenumber, solves for frequency)"""
-        # Check if the system is coupled
-        is_coupled = isinstance(self.dofs, CoupledDofHandler)
+    def solve_temporal(self, input_wavenumber: float, input_theta: float = 0.0, target_frequency: float = 0.0, n_modes: int = 10) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """
+        Solves temporal stability (given wavenumber, solves for frequency) where matrices are computed such that the eigenvalue problem has the form:
+            [A_0 + (-iw) A_1 + (-iw)^2 A_2 + (-iw)^3 At_3 + (-iw)^4 At_4 + ...] {x} = 0
+        """
         # Retrieve scaling parameters
         L_ref = self.props.L_ref
         V_ref = self.props.V_ref
-        # Assemble global system matrices
-        K0, K1, K11, C0, C1, C11, M0, M1, M2 = self._assemble_global_matrices(fluid_matrices, solid_matrices, block_shear)
-        # Add springs stiffness contribution to K0 if the system is coupled (only for the solid DOFs)
-        if is_coupled:
-            K0 += bcs.K_spring
-        # Build scaling matrices
-        Q, F, gamma = self._build_scaling_matrices()
         # Get non-dimensionalized target frequency
-        w = target_w * L_ref / V_ref
-        # Auxiliary matrices
-        Kt = K0 + 1j * input_k * K1 + input_k**2 * K11
-        Ct = C0 + 1j * input_k * C1 + input_k**2 * C11
-        Mt = M0 + 1j * input_k * M1
-        Tt = M2
+        w = target_frequency * L_ref / V_ref
         # Boundary conditions matrices
-        It0 = Q @ bcs.P
-        It1 = sp.csc_matrix((self.dofs.n_dofs, bcs.P.shape[1]))
-        Ht = bcs.P.T @ F
-        if is_coupled:
-            # Get base flow velocity gradients at the fsi interfaces
-            _ , dU_dy_0 =self.props.get_base_flow(y=0.0)
-            _ , dU_dy_1 =self.props.get_base_flow(y=self.dofs.fluid_dofs.mesh.y_coords[-1])
-            dU_dy_bottom = [dU_dy_0, 0.0]
-            dU_dy_top    = [dU_dy_1, 0.0]
-            # Apply FSI coupling conditions (It = It0 - iw * It1)
-            It0 = It0 - (dU_dy_bottom[0] * L_ref / V_ref) * (Q @ bcs.X0) - (dU_dy_top[0] * L_ref / V_ref) * (Q @ bcs.X1) \
-                      - (dU_dy_bottom[1] * L_ref / V_ref) * (Q @ bcs.Z0) - (dU_dy_top[1] * L_ref / V_ref) * (Q @ bcs.Z1)
-            It1 = (L_ref / V_ref) * (Q @ bcs.Y)
-            Ht = Ht + gamma * (bcs.Y.T @ F)
-        # Linearized system matrices
-        #   (Ht * [ Kt - iw * Ct - w^2 * Mt - w^4 * Tt] * (It0 - iw * It1)) * {x} = {0} (w with dimensions)
-        # or
-        #   (Ht * [ Kt * It0 - lambda * (V_ref / L_ref) * (Ct * It0 + Kt * It1) + lambda^2 * (V_ref / L_ref)^2 * (Mt * It0 + Ct * It1) - lambda^3 * (V_ref / L_ref)^3 * Mt * It1 - lambda^4 * (V_ref / L_ref)^4 * Tt * It0 + lambda^5 * (V_ref / L_ref)^5* Tt * It1]) * {x} = 0
-        A_list = [
-            Ht @ Kt @ It0,
-           -Ht @ ((V_ref / L_ref) * (Ct @ It0 + Kt @ It1)),
-            Ht @ ((V_ref / L_ref)**2 * (Mt @ It0 + Ct @ It1)),
-           -Ht @ ((V_ref / L_ref)**3 * Mt @ It1),
-           -Ht @ ((V_ref / L_ref)**4 * Tt @ It0),
-            Ht @ ((V_ref / L_ref)**5 * Tt @ It1),
-        ]
+        Pr_0 = self.P[(0, 0, 0)] @ self.Q 
+        Pr_1 = self.P.get((1, 0, 0), sp.csc_matrix(self.P[(0, 0, 0)].shape)) @ self.Q
+        Pl = self.F @ self.R 
+        # Find the maximum order of the polynomial eigenvalue problem
+        max_order = max((t + 1 for t, _, _ in self.indices), default=-1)
+        # Initialize list of At matrices for each order (up to the maximum order found in the assembly)
+        At = [sp.csc_matrix((self.n_free_dofs, self.n_free_dofs), dtype=complex) for _ in range(max_order + 1)] 
+        # Populate list of At matrices
+        # [At[0] + w * At[1] + w^2 * At[2] + ...] {x} = {0}   (Note: imaginary numbers are included in the At matrices so that the eigenvalues are directly the frequencies)
+        for t_order, x_order, z_order in self.indices:
+            degree = x_order + z_order
+            spatial_scale = input_wavenumber**degree * np.cos(input_theta)**x_order * np.sin(input_theta)**z_order
+            if degree % 2 == 1: # Odd degree
+                spatial_scale *= 1j
+            At[t_order]  += (-1j * V_ref / L_ref)**t_order * (Pl @ (spatial_scale * self._A[(t_order, x_order, z_order)]) @ Pr_0)
+            At[t_order + 1] += (-1j * V_ref / L_ref)**(t_order + 1) * (Pl @ (spatial_scale * self._A[(t_order, x_order, z_order)]) @ Pr_1)
         # Solve generalized eigenvalues problem (A_list[0] + lambda * A_list[1] + lambda^2 * A_list[2] + lambda^3 * A_list[3] + lambda^4 * A_list[4] + lambda^5 * A_list[5]) {x} = 0
-        eigvals, eigvecs = neigs(A_list, n_modes, 1j * w)   # eigvals = lambda 
+        eigvals, eigvecs = neigs(At, n_modes, w)    # eigvals = lambda 
         # Recover frequency units
-        eigvals = -1j * eigvals * (V_ref / L_ref)           # eigvals = w (with units)
+        eigvals = eigvals * (V_ref / L_ref)         # eigvals = w (with units)
         # Normalize eigenvector
-        eigvecs = It0 @ eigvecs + It1 @ (eigvecs * (-1j * eigvals[None, :]))  # Recover boundary conditions
+        eigvecs = Pr_0 @ eigvecs + Pr_1 @ (eigvecs * (-1j * eigvals[None, :]))  # Recover boundary conditions
         v_dofs = self.dofs.v_dofs.flatten()
-        fact = np.sqrt(np.sum(eigvecs[v_dofs, :].conj() * (C0[v_dofs, :][:, v_dofs] @ eigvecs[v_dofs, :]), axis=0))
+        fact = np.sqrt(np.sum(eigvecs[v_dofs, :].conj() * (self._A[(1, 0, 0)][v_dofs, :][:, v_dofs] @ eigvecs[v_dofs, :]), axis=0))
         eigvecs = eigvecs / fact[None, :]
         # Reaction forces vector
-        forces = Kt @ eigvecs + Ct @ (eigvecs * (-1j * eigvals[None, :])) - Mt @ (eigvecs * eigvals[None, :]**2) - Tt @ (eigvecs * eigvals[None, :]**4)
+        forces = np.zeros_like(eigvecs, dtype=complex)
+        for t_order, x_order, z_order in self.indices:
+            degree = x_order + z_order
+            spatial_scale = input_wavenumber**degree * np.cos(input_theta)**x_order * np.sin(input_theta)**z_order
+            if degree % 2 == 1: # Odd degree
+                spatial_scale *= 1j
+            forces += (spatial_scale * self._A[(t_order, x_order, z_order)]) @ (eigvecs * (-1j * eigvals[None, :])**t_order)
         return eigvals, eigvecs, forces
     
 #==============================================================================
 # Generalized eigenvalue solver for polynomial eigenvalue problems via linearization
 #==============================================================================
 def neigs(A_list: list[sp.spmatrix], k: int, sigma: complex) -> tuple[np.ndarray, np.ndarray]:
-    """Solves the polynomial eigenvalue problem via linearization:      
-            [A_0 + lambda*A_1 + lambda^2*A_2 + ...] * {x} = 0
+    """
+    Solves the polynomial eigenvalue problem via linearization:      
+        [A_0 + lambda A_1 + lambda^2 A_2 + ...] {x} = 0
     """
     # Create a local copy so we don't accidentally mutate the list in the caller function
     A_list = A_list.copy()

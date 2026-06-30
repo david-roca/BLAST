@@ -58,10 +58,10 @@ fluid_data = FluiProperties(
 
 ## 2. Solid properties (`SolidProperties`)
 
-The `SolidProperties` class defines structural density ($\rho$), the constitutive stiffness tensor ($\mathbf{C}$), and optional damping ($\eta$, $\alpha$):
+The `SolidProperties` class defines structural density ($\rho$), the constitutive stiffness tensor ($\mathbf{C}$), and optional damping ($\eta$, $\beta$):
 $$
-\dot{\mathbf{p}} = \rho \ddot{\mathbf{u}} \\
-\mathbf{\sigma} = (1 + \text{i}\eta)\mathbf{C} : \mathbf{\varepsilon} + \alpha\mathbf{C} :\dot{\mathbf{\varepsilon}}
+\dot{\boldsymbol{p}} = \rho \ddot{\boldsymbol{u}} \\
+\boldsymbol{\sigma} = (1 + \text{i}\eta)\mathbf{C} : \boldsymbol{\varepsilon} + \beta\mathbf{C} :\dot{\boldsymbol{\varepsilon}}
 $$
 *Note: The constitutive tensor is given in Voigt notation as a 2D matrix.*
 
@@ -74,7 +74,7 @@ aluminum = SolidProperties.from_isotropic(rho=2700.0, E=69.9, nu=0.33, dim=2, pl
 ### Applying Structural Damping
 You can apply damping in one of two ways (you cannot use both simultaneously):
 * `loss_factor`**:** Applies a constant, frequency-independent structural damping ($\eta$).
-* `damping_coeff`**:** Applies a frequency-dependent viscous damping ($\alpha$).
+* `damping_coeff`**:** Applies a frequency-dependent viscous damping ($\beta$).
 ```python
 # Adding a 2% constant loss factor
 steel_damped = SolidProperties.from_isotropic(rho=7800.0, E=200e9, nu=0.3, dim=1, loss_factor=0.02)
@@ -90,9 +90,9 @@ This class also computes frequency-dependent effective properties by internally 
 
 To define a metamaterial, you must supply the homogenized solid properties along with the resonator masses (`res_rho`), natural frequencies (`res_omega`), and coupling tensors (`D_tensor`, `S_tensor`, `T_tensor`).
 $$
-\dot{\mathbf{p}} = \rho \ddot{\mathbf{u}} + \mathbf{D}_i \ddot{q}_i \\
-\mathbf{\sigma} = (1 + \text{i}\eta)\mathbf{C} : \mathbf{\varepsilon} + \alpha\mathbf{C} :\dot{\mathbf{\varepsilon}} + \mathbf{S}_i \ddot{q}_i \\
-\mathbf{T}_{ij} \ddddot{q_j} + \rho_{\text{res},i} \ddot{q}_i + \rho_{\text{res},i}\omega_{\text{res},i}^2 q_i + \mathbf{D}_i^\text{T} \cdot \ddot{\mathbf{u}} + \mathbf{S}_i^\text{T} : \ddot{\mathbf{\varepsilon}} = 0
+\dot{\boldsymbol{p}} = \rho \ddot{\boldsymbol{u}} + \mathbf{D}_i \ddot{q}_i \\
+\boldsymbol{\sigma} = (1 + \text{i}\eta)\mathbf{C} : \boldsymbol{\varepsilon} + \beta\mathbf{C} :\dot{\boldsymbol{\varepsilon}} + \mathbf{S}_i \ddot{q}_i \\
+\mathbf{T}_{ij} \ddddot{q_j} + \rho_{\text{res},i} \ddot{q}_i + \rho_{\text{res},i}\omega_{\text{res},i}^2 q_i + \mathbf{D}_i^\text{T} \cdot \ddot{\boldsymbol{u}} + \mathbf{S}_i^\text{T} : \ddot{\boldsymbol{\varepsilon}} = 0
 $$
 ```python
 from fem.physics import MetamaterialProperties
@@ -116,7 +116,7 @@ meta = MetamaterialProperties(rho=1200.0, C=C_eff, loss_factor=0.001, res_rho=re
 
 Once the metamaterial properties are defined, it is possible to get the dynamic effective tensors for a given frequency:
 $$
-\left\{ \begin{matrix} \mathbf{p} \\ \mathbf{\sigma} \end{matrix} \right\} = \left[ \begin{matrix} \rho_\text{eff} (\omega) & \mathbf{D}_\text{eff} (\omega) \\ \mathbf{S}_\text{eff} (\omega) & \mathbf{C}_\text{eff} (\omega) \end{matrix} \right] \left\{ \begin{matrix} \dot{\mathbf{u}} \\ \varepsilon \end{matrix} \right\}
+\left\{ \begin{matrix} \boldsymbol{p} \\ \boldsymbol{\sigma} \end{matrix} \right\} = \left[ \begin{matrix} \rho_\text{eff} (\omega) & \mathbf{D}_\text{eff} (\omega) \\ \mathbf{S}_\text{eff} (\omega) & \mathbf{C}_\text{eff} (\omega) \end{matrix} \right] \left\{ \begin{matrix} \dot{\boldsymbol{u}} \\ \boldsymbol{\varepsilon} \end{matrix} \right\}
 $$
 
 ```python
@@ -128,4 +128,24 @@ rho_eff = meta.get_rho_eff(omega)
 C_eff = meta.get_C_eff(omega)
 D_eff = meta.get_D_eff(omega)
 S_eff = meta.get_S_eff(omega)
+```
+
+## 4. Plate/membrane properties (`PlateProperties`)
+
+For thin structures like spring-backed plates and membranes, use `PlateProperties`. The DOF handler will also assign DOFs accordingly (e.g., in a 2D case, the x-displacement is replaced by the plate section rotation). The governing equations are:
+$$
+m \ddot{u} +  \beta_\text{k}K \dot{u} + (1 + \text{j}\eta_\text{k})Ku + \partial_x (\beta_\text{t} T \partial_x \dot{u}) + \partial_x[(1+\text{j}\eta_\text{t})T \partial_xu] - \partial_x^2(\beta_\text{b}B \partial_x^2\dot{u}) - \partial_x^2[(1 + \text{j}\eta_\text{b})B \partial_x^2 u]  = f
+$$
+where $m$ is the mass per unit area, $K$ is the distributed spring stiffness, $T$ is the in-plane tension, and $B$ is the bending stiffness. The damping coefficients $\beta_\text{k}$, $\beta_\text{t}$, and $\beta_\text{b}$ apply viscous damping to the corresponding terms, while the loss factors $\eta_\text{k}$, $\eta_\text{t}$, and $\eta_\text{b}$ apply structural damping.
+
+The mass and bending stiffness can be calculated from the plate thickness and the material properties using the `from_material` helper method:
+
+```python
+from fem.physics import PlateProperties
+
+# Define the properties for a damped 2D aluminum plate of thickness 0.01 m
+Al_plate = PlateProperties.from_material(rho=2700.0, E=70e9, nu=0.3, thickness=0.01, loss_factor_b=0.001)
+
+# Define the properties for a spring-backed plate with mass per unit area of 5 kg/m^2 and spring stiffness of 1000 N/m^3
+spring_plate = PlateProperties(m=5.0, K=1000.0)
 ```

@@ -58,19 +58,19 @@ felem = ElementL3(n_gauss=3)
 fmat = FluidMatrices(element=felem, dofs=fdofs, properties=fprop).assemble()
 
 # Boundary conditions
-fbcs = FluidBoundaryConditions(dofs=fdofs, fixed_p_node=False)
+fbcs = FluidBoundaryConditions(dofs=fdofs)
 
 # Solve system
-fslv = StabilitySolver(fdofs, fprop)
+fslv = StabilitySolver(fprop, fdofs, bcs=fbcs, fluid_matrices=fmat)
 
 # Spatial problem
 w_input = 0.26 * fprop.V_ref / fprop.L_ref
-k_sp, vec_sp, f_sp = fslv.solve_spatial(w_input, fbcs, fmat, target_k=(1.0 / fprop.L_ref), n_modes=250)
+k_sp, vec_sp, f_sp = fslv.solve_spatial(w_input, target_wavenumber=(1.0 / fprop.L_ref), n_modes=250)
 print(f"Most unstable spatial mode: k = {k_sp[0] * fprop.L_ref:.5f}")
 
 # Temporal problem
 k_input = 1.0 / fprop.L_ref
-w_tp, vec_tp, f_tp = fslv.solve_temporal(k_input, fbcs, fmat, target_w=(0.26 / fprop.L_ref), n_modes=250)
+w_tp, vec_tp, f_tp = fslv.solve_temporal(k_input, target_frequency=(0.26 * fprop.V_ref / fprop.L_ref), n_modes=250)
 print(f"Most unstable temporal mode: w = {w_tp[0] * fprop.L_ref / fprop.V_ref:.5f}")
 
 # Plot eigenvalues

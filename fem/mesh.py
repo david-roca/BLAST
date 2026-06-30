@@ -278,8 +278,8 @@ def _get_fsi_nodes(coords: np.ndarray, nodes_: dict[str, np.ndarray], boundary: 
 @dataclass
 class SolidConfig:
     """Class to hold the configuration parameters for generating a solid mesh, including the bottom left corner coordinates, unit cell dimensions, number of unit cells, number of elements in each section, material indices, whether quadratic elements are used, and boundary conditions. The class includes validation to ensure that the provided parameters are consistent and can be used to generate a valid solid mesh."""
-    # Bottom left corner coordinates of the solid domain
-    x0: float = None
+    # Bottom center corner coordinates of the solid domain
+    x0: float = 0.0
     y0: float = 0.0
     # Unit cell dimensions (tuple for multiple sections or float for single section)
     cell_width: float | list[float] | np.ndarray = None
@@ -289,7 +289,7 @@ class SolidConfig:
     n_cell_y: int = 1
     # Number of elements of each section in unit cell (tuple for multiple sections or int for single section)
     nx: int | list[int] | np.ndarray = None
-    ny: int | list[int] | np.ndarray = 1
+    ny: int | list[int] | np.ndarray = 0 # ny = 0 for plate/membrane cases
     # Material properties
     cell_materials: int | list[int] | np.ndarray = 0
     # Quadratic elements flag
@@ -310,8 +310,6 @@ class SolidConfig:
                 self.nx = np.array([1])
             else:
                 self.nx = np.atleast_1d(self.nx).astype(int)        
-            if self.x0 is None:
-                self.x0 = 0.0
             if self.n_cell_x is None:
                 self.n_cell_x = 1
             expected_size = expected_size * len(self.nx)
@@ -320,7 +318,7 @@ class SolidConfig:
         self.cell_materials = np.array(self.cell_materials, dtype=int)
         if self.cell_materials.size != expected_size:
             raise ValueError("Length of cell_materials must match the total number of sections defined by cell_width and cell_height.")
-        if self.nx is None:
+        if self.nx is None or np.sum(self.ny) == 0: # 1D solid or plate/membrane case
             self.cell_materials = self.cell_materials.flatten()
         else:
             self.cell_materials = self.cell_materials.reshape((len(self.ny), len(self.nx)))
@@ -328,7 +326,7 @@ class SolidConfig:
     # Obtain a FluidSolidInterface object if any of the boundaries is "fluid"
     def get_fluid_solid_interface(self) -> FluidSolidInterface | None:
         """Check if any of the boundaries is of type "fluid" and if so, generate a FluidSolidInterface object with the appropriate x coordinates based on the solid mesh configuration. If no boundary is of type "fluid", return None."""
-        if np.any([kind == "fluid" for kind in self.boundaries.values()]):
+        if np.any([kind == "fluid" for kind in self.boundaries.values()]) or np.sum(self.ny) == 0: # Fluid boundary or plate/membrane case
             if self.cell_width is None: # 1D case
                 return FluidSolidInterface() 
             else:
@@ -346,6 +344,8 @@ class FluidConfig:
     # Unit cell dimensions (tuple for multiple sections or float for single section)
     width: float = None
     height: float = 1.0
+    # Streamwise offset
+    x0: float = 0.0
     # Number of elements of each section in unit cell (tuple for multiple sections or int for single section)
     nx: int = None
     ny: int = 64
@@ -422,7 +422,9 @@ class Mesh:
     nodes_: dict[str, np.ndarray] = field(default_factory=dict)             # Nodes contained in each set
     elements_: dict[str | int, np.ndarray] = field(default_factory=dict)    # Elements contained in each set
     bnd_elements_: dict[str, np.ndarray] = field(default_factory=dict)      # Boundary elements contained in each set
-    
+    # Streamwise offset
+    x0: float = 0.0     # By default, the domain is centred at x=0
+
     # Dimensions
     @property
     def n_dim(self) -> int:
@@ -602,30 +604,44 @@ class Mesh:
         """Return the coordinates of base nodes in a specific set."""
         return self.coords[self.list_base_nodes_(node_set), :] 
 
-
-
 #=============================================================================
 # Function to generate the solid mesh
 #=============================================================================
 def generate_solid_mesh(config: SolidConfig) -> Mesh:
     """Generate a solid mesh based on the provided configuration parameters. The function creates the nodal coordinates, element connectivities, boundary element connectivities, and sets of nodes and elements for different regions of the mesh. The output is a Mesh object that contains all the relevant information about the generated solid mesh."""
-    y_coords = _get_x_coords(config.cell_height, config.ny, n_cells=config.n_cell_y, x0=config.y0, quadratic=config.quadratic)
-    ny = np.sum(config.ny) * config.n_cell_y
-    if config.cell_width is None: # 1D mesh
-        coords = y_coords[:, None]
-        elements, bnd_elements = _get_element_connectivities_L(ny, quadratic=config.quadratic)
-        elements_ = _get_element_sets(config.ny, n_cell_y=config.n_cell_y, cell_materials=config.cell_materials)
-    else: # 2D mesh
-        x_coords = _get_x_coords(config.cell_width, config.nx, n_cells=config.n_cell_x, x0=config.x0, quadratic=config.quadratic)
-        coords = _generate_grid(x_coords, y_coords)
-        nx = np.sum(config.nx) * config.n_cell_x
-        elements, bnd_elements = _get_element_connectivities_Q(nx, ny, quadratic=config.quadratic)
-        elements_ = _get_element_sets(config.ny, n_cell_y=config.n_cell_y, nx=config.nx, n_cell_x=config.n_cell_x, cell_materials=config.cell_materials)
+    if np.all(config.ny == 0): # Plate/membrane case
+        y_coords = np.array([config.y0])
+        if config.cell_width is None: # Point (for 1D flow simplification)
+            coords = y_coords[:, None]
+            elements = np.array([[0]])
+            bnd_elements = np.array([[0]])
+            elements_ = _get_element_sets(1, n_cell_y=1, cell_materials=config.cell_materials)
+        else:
+            x_ini = config.x0 - 0.5 * np.sum(config.cell_width) * config.n_cell_x
+            x_coords = _get_x_coords(config.cell_width, config.nx, n_cells=config.n_cell_x, x0=x_ini, quadratic=config.quadratic)
+            nx = np.sum(config.nx) * config.n_cell_x
+            coords = _generate_grid(x_coords, y_coords)
+            elements, bnd_elements = _get_element_connectivities_L(nx, quadratic=config.quadratic)
+            elements_ = _get_element_sets(config.nx, n_cell_y=config.n_cell_x, cell_materials=config.cell_materials)
+    else:
+        y_coords = _get_x_coords(config.cell_height, config.ny, n_cells=config.n_cell_y, x0=config.y0, quadratic=config.quadratic)
+        ny = np.sum(config.ny) * config.n_cell_y
+        if config.cell_width is None: # 1D mesh
+            coords = y_coords[:, None]
+            elements, bnd_elements = _get_element_connectivities_L(ny, quadratic=config.quadratic)
+            elements_ = _get_element_sets(config.ny, n_cell_y=config.n_cell_y, cell_materials=config.cell_materials)
+        else: # 2D mesh
+            x_ini = config.x0 - 0.5 * np.sum(config.cell_width) * config.n_cell_x
+            x_coords = _get_x_coords(config.cell_width, config.nx, n_cells=config.n_cell_x, x0=x_ini, quadratic=config.quadratic)
+            coords = _generate_grid(x_coords, y_coords)
+            nx = np.sum(config.nx) * config.n_cell_x
+            elements, bnd_elements = _get_element_connectivities_Q(nx, ny, quadratic=config.quadratic)
+            elements_ = _get_element_sets(config.ny, n_cell_y=config.n_cell_y, nx=config.nx, n_cell_x=config.n_cell_x, cell_materials=config.cell_materials)
     nodes_ = _get_node_sets(coords)
     bnd_elements_ = {}
     for bnd, node_set in nodes_.items():
         bnd_elements_[bnd] = np.where(np.all(np.isin(bnd_elements, node_set), axis=1))[0]
-    return Mesh(coords=coords, elements=elements, bnd_elements=bnd_elements, nodes_=nodes_, elements_=elements_, bnd_elements_=bnd_elements_)
+    return Mesh(coords=coords, elements=elements, bnd_elements=bnd_elements, nodes_=nodes_, elements_=elements_, bnd_elements_=bnd_elements_, x0=config.x0)
 
 #=============================================================================
 # Function to generate the fluid mesh
@@ -638,9 +654,9 @@ def generate_fluid_mesh(config: FluidConfig) -> Mesh:
         elements, bnd_elements = _get_element_connectivities_L(config.ny, quadratic=True)
         elements_ = _get_element_sets(config.ny)
     else: # 2D mesh
-        x0 = -0.5 * np.sum(config.width)
         nx = np.sum(config.nx)
-        x_coords = _get_x_coords(config.width, config.nx, x0=x0, quadratic=True)
+        x_ini = config.x0 - 0.5 * np.sum(config.width)
+        x_coords = _get_x_coords(config.width, config.nx, x0=x_ini, quadratic=True)
         coords = _generate_grid(x_coords, y_coords)
         elements, bnd_elements = _get_element_connectivities_Q(nx, config.ny, quadratic=True)
         elements_ = _get_element_sets(config.ny, nx=config.nx)
@@ -649,4 +665,4 @@ def generate_fluid_mesh(config: FluidConfig) -> Mesh:
     bnd_elements_ = {}
     for bnd, node_set in nodes_.items():
         bnd_elements_[bnd] = np.where(np.all(np.isin(bnd_elements, node_set), axis=1))[0]
-    return Mesh(coords=coords, elements=elements, bnd_elements=bnd_elements, nodes_=nodes_, elements_=elements_, bnd_elements_=bnd_elements_)
+    return Mesh(coords=coords, elements=elements, bnd_elements=bnd_elements, nodes_=nodes_, elements_=elements_, bnd_elements_=bnd_elements_, x0=config.x0)
