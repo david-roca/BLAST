@@ -107,3 +107,240 @@ def plot_mode_shapes_1d(eigvecs: np.ndarray, eigvals: np.ndarray, mode_idx: int,
     # Clean up layout
     plt.tight_layout()
     #plt.show()
+
+
+def plot_mode_shapes_2d(eigvecs: np.ndarray, eigvals: np.ndarray, mode_idx: int, dofs: FluidDofHandler | CoupledDofHandler, coords_fluid: np.ndarray,coords_solid: np.ndarray = None):
+    """
+    Plots the contour of the eigvectors and amplitude of the mode shapes for a given eigenvalue.
+    
+    Parameters:
+    - eigvecs: The full eigenvector matrix from the solver
+    - mode_idx: The index of the mode you want to plot (e.g., 0 for the most unstable)
+    - dofs: DOF handler object
+    - coords_fluid: The coordinates for the fluid nodes
+    """
+    # Check is it is a coupled system
+    is_coupled = isinstance(dofs, CoupledDofHandler) 
+    # Extract the single complex eigenvector for the chosen mode
+    mode = eigvecs[:, mode_idx]
+    eigvalue = eigvals[mode_idx]
+
+    vx_idx = dofs.v_dofs[:, 0]
+    vy_idx = dofs.v_dofs[:, 1]
+    p_idx  = dofs.p_dofs
+    if is_coupled:
+        u_idx = dofs.u_dofs.flatten()
+    
+    # Extract the actual complex mode shapes arrays
+    phi_vx = mode[vx_idx]
+    phi_vy = mode[vy_idx]
+    phi_p  = mode[p_idx[p_idx != -1]]
+    if is_coupled:
+        phi_u  = mode[u_idx]
+    # Plot the velocidty contour
+    x_coords = coords_fluid[:, 0]
+    y_coords = coords_fluid[:, 1]
+    
+    fig, axes = plt.subplots(1,4, figsize=(18, 5), sharex=True, sharey=True)
+    fig.suptitle(f'Fluid Mode Shape Profiles (Mode {1 + mode_idx}): λ = {eigvals[mode_idx]:.5f}', fontsize=14, fontweight='bold')
+    # Normalization
+    phi_vx /= np.max(np.abs(phi_vx))
+    phi_vy /= np.max(np.abs(phi_vx))
+    phi_p /= np.max(np.abs(phi_vx))
+    # Horizontal velocity
+    contour_real = axes[0].tricontourf(x_coords, y_coords, np.abs(phi_vx), levels=100, cmap='jet')
+    cbar = fig.colorbar(contour_real, ax=axes[0], orientation='horizontal', pad=0.15)
+    cbar.set_ticks([contour_real.levels[0], contour_real.levels[-1]]) 
+    cbar.set_label(r"$v_x$")
+    axes[0].set_xlabel(r"x", fontsize=12)
+    axes[0].set_ylabel(r"y", fontsize=12)
+    # TS Wave propagation
+    contour_abs = axes[1].tricontourf(x_coords, y_coords, 2*np.abs(phi_vx)*np.exp(-np.imag(eigvalue*x_coords))*np.cos(np.real(eigvalue)*x_coords+np.angle(phi_vx)), levels=100, cmap='jet')
+    cbar = fig.colorbar(contour_abs, ax=axes[1], orientation='horizontal', pad=0.15)
+    cbar.set_ticks([contour_abs.levels[0], contour_abs.levels[-1]])
+    cbar.set_label(r"$\tilde{v}_x$")
+    axes[1].set_xlabel(r"x", fontsize=12)
+    # Vertical velocity
+    contour_imag = axes[2].tricontourf(x_coords, y_coords, np.abs(phi_vy), levels=100, cmap='jet')
+    cbar = fig.colorbar(contour_imag, ax=axes[2], orientation='horizontal', pad=0.15)
+    cbar.set_ticks([contour_imag.levels[0], contour_imag.levels[-1]])
+    cbar.set_label(r"$v_y$")
+    axes[2].set_xlabel(r"x", fontsize=12)
+    # TS Wave propagation
+    contour_abs = axes[3].tricontourf(x_coords, y_coords, 2*np.abs(phi_vy)*np.exp(-np.imag(eigvalue*x_coords))*np.cos(np.real(eigvalue)*x_coords+np.angle(phi_vy)), levels=100, cmap='jet')
+    cbar = fig.colorbar(contour_abs, ax=axes[3], orientation='horizontal', pad=0.15)
+    cbar.set_ticks([contour_abs.levels[0], contour_abs.levels[-1]])
+    cbar.set_label(r"$\tilde{v}_y$")
+    axes[3].set_xlabel(r"x", fontsize=12)
+
+    if is_coupled:
+        fig, axes = plt.subplots(1,4, figsize=(18, 5), sharex=True, sharey=True)
+        fig.suptitle(f'Solid Mode Shape Profiles (Mode {1 + mode_idx}): λ = {eigvals[mode_idx]:.5f}', fontsize=14, fontweight='bold')
+        # Normalization
+        phi_ux = phi_u[0::2]#/np.max(np.abs(phi_vx))
+        phi_uy = phi_u[1::2]#/np.max(np.abs(phi_vx))
+        # Horizontal velocity
+        contour = axes[0].tricontourf(coords_solid[:,0], coords_solid[:,1], np.abs(phi_ux), levels=100, cmap='jet')
+        cbar = fig.colorbar(contour, ax=axes[0], orientation='horizontal', pad=0.15)
+        cbar.set_ticks([contour.levels[0], contour.levels[-1]]) 
+        cbar.set_label(r"$u_x$")
+        axes[0].set_xlabel(r"x", fontsize=12)
+        axes[0].set_ylabel(r"y", fontsize=12)
+        # Elastic wave mode
+        contour_abs = axes[1].tricontourf(coords_solid[:,0], coords_solid[:,1],2*np.abs(phi_ux)*np.exp(-np.imag(eigvalue*coords_solid[:,0]))*np.cos(np.real(eigvalue)*coords_solid[:,0]+np.angle(phi_ux)), levels=100, cmap='jet')
+        cbar = fig.colorbar(contour_abs, ax=axes[1], orientation='horizontal', pad=0.15)
+        cbar.set_ticks([contour_abs.levels[0], contour_abs.levels[-1]])
+        cbar.set_label(r"$\tilde{u}_x$")
+        axes[1].set_xlabel(r"x", fontsize=12)
+        # Vertical velocity
+        contour_imag = axes[2].tricontourf(coords_solid[:,0], coords_solid[:,1], np.abs(phi_uy), levels=100, cmap='jet')
+        cbar = fig.colorbar(contour_imag, ax=axes[2], orientation='horizontal', pad=0.15)
+        cbar.set_ticks([contour_imag.levels[0], contour_imag.levels[-1]])
+        cbar.set_label(r"$u_y$")
+        axes[2].set_xlabel(r"x", fontsize=12)
+        # Elastic wave mode
+        contour_abs = axes[3].tricontourf(coords_solid[:,0], coords_solid[:,1],2*np.abs(phi_uy)*np.exp(-np.imag(eigvalue*coords_solid[:,0]))*np.cos(np.real(eigvalue)*coords_solid[:,0]+np.angle(phi_uy)), levels=100, cmap='jet')
+        cbar = fig.colorbar(contour_abs, ax=axes[3], orientation='horizontal', pad=0.15)
+        cbar.set_ticks([contour_abs.levels[0], contour_abs.levels[-1]])
+        cbar.set_label(r"$\tilde{u}_y$")
+        axes[3].set_xlabel(r"x", fontsize=12)
+
+
+
+def plot_mode_shapes_2d_temporal(eigvecs: np.ndarray, eigvals: np.ndarray, mode_idx: int, dofs: FluidDofHandler | CoupledDofHandler, coords_fluid: np.ndarray,coords_solid: np.ndarray = None):
+    """
+    Plots the contour of the eigvectors and amplitude of the mode shapes for a given eigenvalue.
+    
+    Parameters:
+    - eigvecs: The full eigenvector matrix from the solver
+    - mode_idx: The index of the mode you want to plot (e.g., 0 for the most unstable)
+    - dofs: DOF handler object
+    - coords_fluid: The coordinates for the fluid nodes
+    """
+    # Check is it is a coupled system
+    is_coupled = isinstance(dofs, CoupledDofHandler) 
+    # Extract the single complex eigenvector for the chosen mode
+    mode = eigvecs[:, mode_idx]
+    eigvalue = eigvals[mode_idx]
+
+    vx_idx = dofs.v_dofs[:, 0]
+    vy_idx = dofs.v_dofs[:, 1]
+    p_idx  = dofs.p_dofs
+    if is_coupled:
+        u_idx = dofs.u_dofs.flatten()
+    
+    # Extract the actual complex mode shapes arrays
+    phi_vx = mode[vx_idx]
+    phi_vy = mode[vy_idx]
+    phi_p  = mode[p_idx[p_idx != -1]]
+    if is_coupled:
+        phi_u  = mode[u_idx]
+    # Plot the velocidty contour
+    x_coords = coords_fluid[:, 0]
+    y_coords = coords_fluid[:, 1]
+    
+    fig, axes = plt.subplots(1,4, figsize=(18, 5), sharex=True, sharey=True)
+    fig.suptitle(f'Fluid Mode Shape Profiles (Mode {1 + mode_idx}): λ = {eigvals[mode_idx]:.5f}', fontsize=14, fontweight='bold')
+    # Normalization
+    phi_vx /= np.max(np.abs(phi_vx))
+    phi_vy /= np.max(np.abs(phi_vx))
+    phi_p /= np.max(np.abs(phi_vx))
+    # Horizontal velocity
+    contour_real = axes[0].tricontourf(x_coords, y_coords, np.abs(phi_vx), levels=100, cmap='jet')
+    cbar = fig.colorbar(contour_real, ax=axes[0], orientation='horizontal', pad=0.15)
+    cbar.set_ticks([contour_real.levels[0], contour_real.levels[-1]]) 
+    cbar.set_label(r"$v_x$")
+    axes[0].set_xlabel(r"x", fontsize=12)
+    axes[0].set_ylabel(r"y", fontsize=12)
+    # TS Wave propagation
+    contour_abs = axes[1].tricontourf(x_coords, y_coords, 2*np.abs(phi_vx)*np.exp(-np.imag(eigvalue*x_coords))*np.cos(np.real(eigvalue)*x_coords+np.angle(phi_vx)), levels=100, cmap='jet')
+    cbar = fig.colorbar(contour_abs, ax=axes[1], orientation='horizontal', pad=0.15)
+    cbar.set_ticks([contour_abs.levels[0], contour_abs.levels[-1]])
+    cbar.set_label(r"$\tilde{v}_x$")
+    axes[1].set_xlabel(r"x", fontsize=12)
+    # Vertical velocity
+    contour_imag = axes[2].tricontourf(x_coords, y_coords, np.abs(phi_vy), levels=100, cmap='jet')
+    cbar = fig.colorbar(contour_imag, ax=axes[2], orientation='horizontal', pad=0.15)
+    cbar.set_ticks([contour_imag.levels[0], contour_imag.levels[-1]])
+    cbar.set_label(r"$v_y$")
+    axes[2].set_xlabel(r"x", fontsize=12)
+    # TS Wave propagation
+    contour_abs = axes[3].tricontourf(x_coords, y_coords, 2*np.abs(phi_vy)*np.exp(-np.imag(eigvalue*x_coords))*np.cos(np.real(eigvalue)*x_coords+np.angle(phi_vy)), levels=100, cmap='jet')
+    cbar = fig.colorbar(contour_abs, ax=axes[3], orientation='horizontal', pad=0.15)
+    cbar.set_ticks([contour_abs.levels[0], contour_abs.levels[-1]])
+    cbar.set_label(r"$\tilde{v}_y$")
+    axes[3].set_xlabel(r"x", fontsize=12)
+
+    if is_coupled:
+        fig, axes = plt.subplots(1,4, figsize=(18, 5), sharex=True, sharey=True)
+        fig.suptitle(f'Solid Mode Shape Profiles (Mode {1 + mode_idx}): λ = {eigvals[mode_idx]:.5f}', fontsize=14, fontweight='bold')
+        # Normalization
+        phi_ux = phi_u[0::2]#/np.max(np.abs(phi_vx))
+        phi_uy = phi_u[1::2]#/np.max(np.abs(phi_vx))
+        # Horizontal velocity
+        contour = axes[0].tricontourf(coords_solid[:,0], coords_solid[:,1], np.abs(phi_ux), levels=100, cmap='jet')
+        cbar = fig.colorbar(contour, ax=axes[0], orientation='horizontal', pad=0.15)
+        cbar.set_ticks([contour.levels[0], contour.levels[-1]]) 
+        cbar.set_label(r"$u_x$")
+        axes[0].set_xlabel(r"x", fontsize=12)
+        axes[0].set_ylabel(r"y", fontsize=12)
+        # Elastic wave mode
+        contour_abs = axes[1].tricontourf(coords_solid[:,0], coords_solid[:,1],2*np.abs(phi_ux)*np.exp(-np.imag(eigvalue*coords_solid[:,0]))*np.cos(np.real(eigvalue)*coords_solid[:,0]+np.angle(phi_ux)), levels=100, cmap='jet')
+        cbar = fig.colorbar(contour_abs, ax=axes[1], orientation='horizontal', pad=0.15)
+        cbar.set_ticks([contour_abs.levels[0], contour_abs.levels[-1]])
+        cbar.set_label(r"$\tilde{u}_x$")
+        axes[1].set_xlabel(r"x", fontsize=12)
+        # Vertical velocity
+        contour_imag = axes[2].tricontourf(coords_solid[:,0], coords_solid[:,1], np.abs(phi_uy), levels=100, cmap='jet')
+        cbar = fig.colorbar(contour_imag, ax=axes[2], orientation='horizontal', pad=0.15)
+        cbar.set_ticks([contour_imag.levels[0], contour_imag.levels[-1]])
+        cbar.set_label(r"$u_y$")
+        axes[2].set_xlabel(r"x", fontsize=12)
+        # Elastic wave mode
+        contour_abs = axes[3].tricontourf(coords_solid[:,0], coords_solid[:,1],2*np.abs(phi_uy)*np.exp(-np.imag(eigvalue*coords_solid[:,0]))*np.cos(np.real(eigvalue)*coords_solid[:,0]+np.angle(phi_uy)), levels=100, cmap='jet')
+        cbar = fig.colorbar(contour_abs, ax=axes[3], orientation='horizontal', pad=0.15)
+        cbar.set_ticks([contour_abs.levels[0], contour_abs.levels[-1]])
+        cbar.set_label(r"$\tilde{u}_y$")
+        axes[3].set_xlabel(r"x", fontsize=12)
+
+def sort_modes_2d(eigvecs: np.ndarray, eigvals: np.ndarray, forces: np.ndarray, dofs: FluidDofHandler | CoupledDofHandler, coords_fluid: np.ndarray, tol=1e-4):
+    # Check is it is a coupled system
+    # Extract the single complex eigenvector for the chosen mode
+    divlst=[]    
+    for i in range(len(eigvals)):
+
+        mode = eigvecs[:, i]
+        vx_idx = dofs.v_dofs[:, 0]
+        vy_idx = dofs.v_dofs[:, 1]
+        # Extract the actual complex mode shapes arrays
+        phi_vx = mode[vx_idx]
+        phi_vy = mode[vy_idx]
+        # Plot the velocidty contour
+        x_coords = coords_fluid[:, 0]
+        y_coords = coords_fluid[:, 1]
+        # Compute divergence
+        from scipy.interpolate import LinearNDInterpolator
+        # We create a function that interpolates the u and v fields
+        interp_vx = LinearNDInterpolator(list(zip(x_coords, y_coords)), phi_vx)
+        interp_vy = LinearNDInterpolator(list(zip(x_coords, y_coords)), phi_vy)
+        eps = 1e-5 
+        # Partial derivatives
+        du_dx = (interp_vx(x_coords+eps, y_coords)-interp_vx(x_coords-eps, y_coords))/(2*eps)
+        dv_dy = (interp_vy(x_coords+eps, y_coords)-interp_vy(x_coords-eps, y_coords))/(2*eps)
+        # Divergence
+        divergence = du_dx + dv_dy
+        divergence = divergence[~np.isnan(divergence)]
+
+        L2norm = np.linalg.norm(np.abs(divergence))
+        divlst.append(L2norm)
+
+    # Convert to a numpy array for easy indexing    
+    div_array = np.array(divlst)
+    # Delete non-physiscal modes
+    mask = div_array < tol
+    div_array = div_array[mask]
+    eigvals = eigvals[mask]
+    eigvecs = eigvecs[:,mask]
+    forces = forces[:,mask]
+    print(f'L2 Norm of divergence field of modes:',div_array)
+    return eigvals, eigvecs, forces

@@ -1,8 +1,8 @@
 # %%
 import numpy as np
-import scipy as sp
 import matplotlib.pyplot as plt
-import scipy.io as sio
+import os 
+from scipy.interpolate import Akima1DInterpolator
 
 from fem.physics import FluidProperties
 from fem.mesh import FluidConfig, generate_fluid_mesh
@@ -11,7 +11,6 @@ from fem.elements import ElementQ9
 from fem.assembly import FluidMatrices
 from fem.bcs import FluidBoundaryConditions
 from fem.solver import StabilitySolver
-from fem.post import plot_mesh_2d
 
 # Fluid data
 height = 2.0 * 4.2e-4
@@ -28,9 +27,9 @@ fprop = FluidProperties(
 fconfig = FluidConfig(
     width = width,
     height = height,
-    ny = 64,
+    ny = 32,  # Remember nx=ny/4
     spacing = "geometric",
-    growth_rate = (1.05, 0),
+    growth_rate = (1.0, 0),
     boundaries = { 
         "top":      "wall",   # Rigid wall
         "bottom":   "wall",   # Rigid wall
@@ -39,20 +38,6 @@ fconfig = FluidConfig(
 
 # Generate meshes
 fmesh = generate_fluid_mesh(fconfig)
-
-# Plot mesh
-plot_mesh_2d(fmesh.coords / height, fmesh.elements, show_nodes=False)
-
-# Plot base flow velocity profile
-y_data = fmesh.y_coords
-V_data, dV_dy_data = fprop.get_base_flow(y_data)
-fig, ax = plt.subplots(figsize=(10, 6))
-ax.plot(V_data / fprop.V_ref, y_data / fprop.L_ref, label="V")
-ax.plot(dV_dy_data / fprop.V_ref * fprop.L_ref, y_data / fprop.L_ref, label="dV/dy")
-ax.grid(True, linestyle='--', alpha=0.5)
-ax.legend(loc="upper right")
-ax.set_ylabel('Y')
-ax.set_title('Base flow velocity profile')
 
 # DOF Handler
 fdofs = FluidDofHandler(mesh=fmesh)
@@ -68,9 +53,34 @@ fbcs = FluidBoundaryConditions(dofs=fdofs)
 
 # Solve system
 fslv = StabilitySolver(fdofs, fprop)
-w_input = 0.25 * fprop.V_ref / fprop.L_ref
-k_sp, vec_sp, f_sp = fslv.solve_spatial(w_input, fbcs, fmat, target_k=(1.0/fprop.L_ref))
-print(k_sp * fprop.L_ref)
 
-# Show plots
+klst = np.linspace(0.8,1.2,30)
+wlst1=[]
+klst2=[]
+klst3=[]
+
+# Fix wall channel flow
+datapath='/home/benja/Documents/00_Satibility/DataPaper'
+fix_complete=np.loadtxt(os.path.join(datapath,'temporal/wvskappa.txt'),dtype=complex)
+rigid_walls_real=Akima1DInterpolator(np.real(fix_complete[::-1,0]),fix_complete[::-1,1])
+rigid_walls_imag=Akima1DInterpolator(np.real(fix_complete[::-1,0]),fix_complete[::-1,2])
+
+for i in range(len(klst)):
+    k_input = klst[i] / fprop.L_ref
+    w_tp, vec_tp, f_tp = fslv.solve_temporal(k_input,fbcs,fmat,target_w=(0.26/fprop.L_ref), n_modes=10)
+    print(w_tp * fprop.L_ref/ fprop.V_ref)
+    # Show plots
+    wlst1.append(w_tp[0] * fprop.L_ref/ fprop.V_ref)
+    
+plt.figure()
+plt.plot(klst,np.real(wlst1))
+plt.plot(klst,rigid_walls_imag(klst),'--k')
+
+plt.figure()
+plt.plot(klst,np.imag(wlst1))
+plt.plot(klst,rigid_walls_imag(klst),'--k')
 plt.show()
+
+
+
+
