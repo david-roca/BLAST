@@ -1,6 +1,6 @@
 import numpy as np
 import scipy.sparse as sp
-from scipy.sparse.linalg import eigs, factorized, LinearOperator
+from scipy.sparse.linalg import eigs, factorized, LinearOperator, norm
 import time
 from fem.physics import FluidProperties
 from fem.dofs import FluidDofHandler, CoupledDofHandler
@@ -67,7 +67,6 @@ class StabilitySolver:
         # Build scaling matrices
         self.Q, self.F = self._build_scaling_matrices(K0_global=self._A[(0, 0, 0)]) # We provide the (0, 0, 0) matrix to K0_global to compute a more informed gamma for preconditioning.
 
-
     def _build_scaling_matrices(self, K0_global: sp.spmatrix = None) -> tuple[sp.diags, sp.diags, float]:
         """Builds the non-dimensionalization matrices Q and F."""
         # Non-dimensionalization parameters
@@ -100,7 +99,7 @@ class StabilitySolver:
         F = sp.diags(f_diag, format='csc')
         return Q, F
 
-    def solve_spatial(self, input_frequency: float, input_theta: float = 0.0, target_wavenumber: float = 1.0, n_modes: int = 10) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    def solve_spatial(self, input_frequency: float, input_theta: float = 0.0, target_wavenumber: float = 1.0, n_modes: int = 10, res: bool = False) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """
         Solves spatial stability (given frequency, solves for wavenumber), where matrices are computed such that the eigenvalue problem has the form:
             [A_0 + ik A_1 + k^2 A_2 + ik^3 Ax_3 + k^4 Ax_4 + ...] {x} = 0        
@@ -126,6 +125,9 @@ class StabilitySolver:
             Ax[degree] += (Pl @ ((-1j * input_frequency)**t_order * spatial_scale * self._A[(t_order, x_order, z_order)]) @ Pr)
         # Solve generalized eigenvalues problem
         eigvals, eigvecs = neigs(Ax, n_modes, k)   # eigvals = lambda
+        # Compute residuals to check the accuracy of the eigenpairs
+        if res:
+            residuals = compute_residual(Ax, eigvals, eigvecs)
         # Recover wavenumber units
         eigvals = eigvals * (1.0 / L_ref)          # eigvals = k (with units)
         # Normalize eigenvector
@@ -141,9 +143,12 @@ class StabilitySolver:
             if degree % 2 == 1: # Odd degree
                 spatial_scale *= 1j
             forces += ((-1j * input_frequency)**t_order * spatial_scale * self._A[(t_order, x_order, z_order)]) @ (eigvecs * (eigvals[None, :]**degree))
-        return eigvals, eigvecs, forces
+        if res:
+            return eigvals, eigvecs, residuals
+        else:
+            return eigvals, eigvecs, forces
     
-    def solve_temporal(self, input_wavenumber: float, input_theta: float = 0.0, target_frequency: float = 0.0, n_modes: int = 10) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    def solve_temporal(self, input_wavenumber: float, input_theta: float = 0.0, target_frequency: float = 0.0, n_modes: int = 10, res: bool = False) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """
         Solves temporal stability (given wavenumber, solves for frequency) where matrices are computed such that the eigenvalue problem has the form:
             [A_0 + (-iw) A_1 + (-iw)^2 A_2 + (-iw)^3 At_3 + (-iw)^4 At_4 + ...] {x} = 0
@@ -172,6 +177,9 @@ class StabilitySolver:
             At[t_order + 1] += (-1j * V_ref / L_ref)**(t_order + 1) * (Pl @ (spatial_scale * self._A[(t_order, x_order, z_order)]) @ Pr_1)
         # Solve generalized eigenvalues problem (A_list[0] + lambda * A_list[1] + lambda^2 * A_list[2] + lambda^3 * A_list[3] + lambda^4 * A_list[4] + lambda^5 * A_list[5]) {x} = 0
         eigvals, eigvecs = neigs(At, n_modes, w)    # eigvals = lambda 
+        # Compute residuals to check the accuracy of the eigenpairs
+        if res:
+            residuals = compute_residual(At, eigvals, eigvecs)
         # Recover frequency units
         eigvals = eigvals * (V_ref / L_ref)         # eigvals = w (with units)
         # Normalize eigenvector
@@ -187,7 +195,10 @@ class StabilitySolver:
             if degree % 2 == 1: # Odd degree
                 spatial_scale *= 1j
             forces += (spatial_scale * self._A[(t_order, x_order, z_order)]) @ (eigvecs * (-1j * eigvals[None, :])**t_order)
-        return eigvals, eigvecs, forces
+        if res:
+            return eigvals, eigvecs, residuals
+        else:
+            return eigvals, eigvecs, forces
     
 #==============================================================================
 # Generalized eigenvalue solver for polynomial eigenvalue problems via linearization
@@ -259,3 +270,25 @@ def neigs(A_list: list[sp.spmatrix], k: int, sigma: complex) -> tuple[np.ndarray
     # Extract only the physical DOFs (first n_dof rows of the eigenvectors)
     eigvecs = Y[:n_dof, :]
     return eigvals, eigvecs
+
+def compute_residual(A_list: list[sp.spmatrix], eigvals: np.ndarray, eigvecs: np.ndarray) -> np.ndarray:
+    """
+    Computes the relative residual of the polynomial eigenvalue problem for each eigenpair (lambda, x):
+        r = || [A_0 + lambda A_1 + lambda^2 A_2 + ...] {x} || / ( ||A_0|| + |lambda| ||A_1|| + |lambda|^2 ||A_2|| + ... ) || x ||
+    """
+    # Create a local copy so we don't accidentally mutate the list in the caller function
+    A_list = A_list.copy()
+    # Dynamically truncate A_list to remove trailing zero-matrices
+    while len(A_list) > 2 and A_list[-1].nnz == 0:
+        A_list.pop()
+    n_modes = len(eigvals)
+    residuals = np.zeros_like(eigvals)
+    mat_norm = np.array([norm(A, ord=2) for A in A_list])
+    for i in range(n_modes):
+        lam = eigvals[i]
+        vec = eigvecs[:, i]
+        vec_norm = np.linalg.norm(vec, ord=2)
+        den = sum((abs(lam)**j) * mat_norm[j] for j in range(len(A_list))) * vec_norm
+        num = np.linalg.norm(sum((lam**j) * A_list[j]  for j in range(len(A_list))) @ vec, ord=2)
+        residuals[i] = num / den
+    return residuals

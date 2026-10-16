@@ -1,7 +1,7 @@
 import numpy as np
 import scipy.sparse as sp
 from collections import defaultdict
-from fem.physics import SolidProperties, MetamaterialProperties, PlateProperties, FluidProperties
+from fem.physics import SolidProperties, MetamaterialProperties, PlateProperties, FluidProperties, ResonatorProperties, ComplianceProperties
 from fem.mesh import Mesh
 from fem.dofs import SolidDofHandler, FluidDofHandler
 from fem.elements import get_jacobian, ElementL2, ElementL3, ElementL2H, ElementQ4, ElementQ9
@@ -20,11 +20,12 @@ class BaseFEM:
 #==============================================================================
 class SolidMatrices(BaseFEM):
     """Class to compute the global solid matrices by integrating the corresponding block tensors at each Gauss point and performing sparse assembly."""
-    def __init__(self, element: ElementL2 | ElementL3 | ElementL2H | ElementQ4 | ElementQ9, dofs: SolidDofHandler, materials: dict[int, SolidProperties | MetamaterialProperties | PlateProperties]):
+    def __init__(self, element: ElementL2 | ElementL3 | ElementL2H | ElementQ4 | ElementQ9, dofs: SolidDofHandler, materials: dict[int, SolidProperties | MetamaterialProperties | PlateProperties | ComplianceProperties], resonators: dict[int, ResonatorProperties] | None = None):
         # Initialize base class
         super().__init__(dofs.mesh, element)
         # Add solid properties
         self.dofs = dofs
+        self.resonators = resonators
         self.props = materials
         self.is_assembled = False
         self._A = {} # Container dict for all matrices: (t_order, x_order, z_order) -> sp.csc_matrix
@@ -34,7 +35,7 @@ class SolidMatrices(BaseFEM):
     def assemble(self):
         """Assemble the global solid matrices by integrating the element matrices at each Gauss point and performing sparse assembly."""
         # Check if the matrices will be complex-valued or not
-        has_loss_factor = False
+        has_loss_factor = True if any(isinstance(p, ComplianceProperties) for p in self.props.values()) else False
         for p in self.props.values():
             for attr_name, attr_value in vars(p).items():
                 if 'loss_factor' in attr_name and attr_value is not None:
@@ -69,6 +70,35 @@ class SolidMatrices(BaseFEM):
         # Assemble sparse matrices
         for key, elem_mat in A_elem.items():
             self._A[key] = sp.coo_matrix((elem_mat.flatten()[mask], (rows, cols)), shape=(n_dofs, n_dofs)).tocsc()
+        # Add lumped resonator contributions if any
+        if self.resonators is not None:
+            for res_id, res_props in self.resonators.items():
+                # Get nodes associated with this lumped resonator
+                nodes = self.dofs.r_dofs[res_id] != -1
+                # Get the resonator DOFs and linked displacement DOFs for these nodes
+                u_dofs = self.dofs.u_dofs[nodes, res_props.direction]
+                r_dofs = self.dofs.r_dofs[res_id][nodes]
+                # Mass matrix
+                if (2, 0, 0) not in self._A:
+                    self._A[(2, 0, 0)] = sp.csc_matrix((n_dofs, n_dofs), dtype=dtype)
+                    self.indices.update([(2, 0, 0)])
+                self._A[(2, 0, 0)][r_dofs, r_dofs] += res_props.m
+                # Stiffness matrix
+                if (0, 0, 0) not in self._A:
+                    self._A[(0, 0, 0)] = sp.csc_matrix((n_dofs, n_dofs), dtype=dtype)
+                    self.indices.update([(0, 0, 0)])
+                self._A[(0, 0, 0)][r_dofs, r_dofs] += res_props.k
+                self._A[(0, 0, 0)][u_dofs, u_dofs] += res_props.k
+                self._A[(0, 0, 0)][u_dofs, r_dofs] += -res_props.k
+                self._A[(0, 0, 0)][r_dofs, u_dofs] += -res_props.k
+                # Damping matrix
+                if (1, 0, 0) not in self._A:
+                    self._A[(1, 0, 0)] = sp.csc_matrix((n_dofs, n_dofs), dtype=dtype)
+                    self.indices.update([(1, 0, 0)])
+                self._A[(1, 0, 0)][r_dofs, r_dofs] += res_props.c
+                self._A[(1, 0, 0)][u_dofs, u_dofs] += res_props.c
+                self._A[(1, 0, 0)][u_dofs, r_dofs] += -res_props.c
+                self._A[(1, 0, 0)][r_dofs, u_dofs] += -res_props.c
         self.is_assembled = True
         print("Solid matrices assembly completed successfully.")
         return self
@@ -279,6 +309,51 @@ class SolidMatrices(BaseFEM):
                 elem_mat[(0, 2, 0)] = T2_elem + B2_elem
                 elem_mat[(0, 3, 0)] = B3_elem
                 elem_mat[(0, 4, 0)] = B4_elem
+        
+        #=======================================================================
+        # COMPLIANCE PHYSICS (Lumped Boundary Condition)
+        #=======================================================================
+        elif isinstance(self.props[mat_id], ComplianceProperties):
+            # Dictionary to store local physics matrices
+            elem_mat = defaultdict(lambda: np.zeros((n_elems, n_dofs_padded, n_dofs_padded), dtype=dtype))  # Key: (t_order, x_order, z_order) -> array
+            # Compute Jacobian
+            x_elem = self.mesh.coords[self.mesh.base_elements]
+            dV, invJ = get_jacobian(self.elem.dNl_dn, self.elem.w_gauss, x_elem[elem_ind])
+            # Dimensions and DOF counts
+            n_dim = self.dofs.u_dofs.shape[1]
+            n_dofs_u = self.dofs.n_dofs_elem_u
+            n_dofs = n_dofs_u
+            # Stiffness properties
+            Kref = 1.0 / np.sqrt(np.abs(self.props[mat_id].Cx)**2 + np.abs(self.props[mat_id].Cy)**2)
+            if self.props[mat_id].Cx == 0.0:
+                Kx = 1e6 * Kref
+            else:
+                Kx = 1.0 / self.props[mat_id].Cx
+            if self.props[mat_id].Cy == 0.0:
+                Ky = 1e6 * Kref
+            else:
+                Ky = 1.0 / self.props[mat_id].Cy
+            if self.elem is None: # If no element is provided it is assumed a 0D case (i.e., domain is a single point)
+                # Damping matrix contribution from inverse of admittance
+                elem_mat[(0, 0, 0)] = Ky
+            else:
+                # Loop through Gauss points
+                for g in range(self.elem.n_gauss):
+                    # Reference shape functions at this Gauss point
+                    N = self.elem.N[g, :]  # shape: (n_nodes,)            
+                    if self.mesh.n_dim == 2: # 2D case
+                        # Build velocity interpolator matrix
+                        Nx = np.zeros((n_elems, n_dofs_u), dtype=dtype)
+                        Nx[:, 0::n_dim] = N
+                        Ny = np.zeros((n_elems, n_dofs_u), dtype=dtype)
+                        Ny[:, 1::n_dim] = N
+                        # Damping matrix contribution from inverse of admittance
+                        elem_mat[(0, 0, 0)] += np.einsum('ea, eb, e -> eab', Nx, Nx, Kx * dV[g])
+                        elem_mat[(0, 0, 0)] += np.einsum('ea, eb, e -> eab', Ny, Ny, Ky * dV[g])
+                    elif self.mesh.n_dim == 3: # 3D case
+                        raise NotImplementedError("3D solid matrices are not implemented yet.")
+                    else:
+                        raise ValueError(f"Unsupported mesh dimensionality: {self.mesh.n_dim}. Only 1D, 2D, and 3D are supported.")                                          
         return dict(elem_mat) # Convert back to standard dict before returning
     
     # Solid matrices decorators

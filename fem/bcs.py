@@ -112,7 +112,7 @@ class FluidBoundaryConditions:
     @property
     def p_free_dofs(self) -> np.ndarray:
         """Returns the indices of the free pressure DOFs in the coupled FSI system."""
-        free_p_dofs_full = self.global2free_dofs[self.dofs.p_dofs.flatten()]
+        free_p_dofs_full = self.global2free_dofs[self.dofs.p_dofs[self.dofs.mesh.base_nodes].flatten()]
         return free_p_dofs_full[free_p_dofs_full != -1]
 
 

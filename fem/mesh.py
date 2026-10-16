@@ -290,8 +290,12 @@ class SolidConfig:
     # Number of elements of each section in unit cell (tuple for multiple sections or int for single section)
     nx: int | list[int] | np.ndarray = None
     ny: int | list[int] | np.ndarray = 0 # ny = 0 for plate/membrane cases
+    # Relative positions of lumped spring-mass-damper resonators inside each cell (values between 0 and 1)
+    x_res: float | list[float] | np.ndarray = None
+    y_res: float | list[float] | np.ndarray = None
     # Material properties
     cell_materials: int | list[int] | np.ndarray = 0
+    res_materials: int | list[int] | np.ndarray = None
     # Quadratic elements flag
     quadratic: bool = False
     # Boundary ID ("top" / "bottom") and types ("fluid" or "wall")
@@ -322,6 +326,20 @@ class SolidConfig:
             self.cell_materials = self.cell_materials.flatten()
         else:
             self.cell_materials = self.cell_materials.reshape((len(self.ny), len(self.nx)))
+        if self.y_res is not None: # There are lumped resonators
+            self.y_res = np.atleast_1d(self.y_res).astype(float)
+            if self.x_res is not None: # It is a 2d arrangement
+                self.x_res = np.atleast_1d(self.x_res).astype(float)
+                if len(self.x_res) != len(self.y_res):
+                    raise ValueError("Length of x_res and y_res must be the same.")
+            else:
+                self.x_res = np.zeros_like(self.y_res)
+            if self.res_materials is not None:
+                self.res_materials = np.atleast_1d(self.res_materials).astype(int)
+                if len(self.res_materials) != len(self.y_res):
+                    raise ValueError("Length of res_materials must match the number of resonators defined by y_res.")
+            else:
+                self.res_materials = np.zeros_like(self.y_res, dtype=int)            
             
     # Obtain a FluidSolidInterface object if any of the boundaries is "fluid"
     def get_fluid_solid_interface(self) -> FluidSolidInterface | None:
@@ -408,6 +426,40 @@ class FluidConfig:
             elif not isinstance(val, FluidSolidInterface):
                 raise ValueError(f"Invalid boundary type for {edge}: {val}. Must be a string ('fluid' or 'wall') or a FluidSolidInterface object.")
 
+#==============================================================================
+# Function to get resonators nodal sets
+#==============================================================================
+def _get_res_nodes(coords: np.ndarray, sconfig: SolidConfig) -> dict[int, np.ndarray]:
+    """Given the node indices and the solid configuration, identify the nodes that correspond to the lumped spring-mass-damper resonators based on their relative positions within each unit cell. The function returns a dictionary with keys as material indices and values as arrays of node indices corresponding to each resonator material."""
+    # Resonator material indices
+    mat_res = np.tile(sconfig.res_materials, sconfig.n_cell_y)
+    # Coordinates of the resonators
+    y_coord_res = sconfig.y0 + (np.repeat(np.arange(sconfig.n_cell_y), len(sconfig.y_res)) + np.tile(sconfig.y_res, sconfig.n_cell_y)) * np.sum(sconfig.cell_height)
+    if sconfig.cell_width is None: # 1D case
+        # Look for closest nodes to the resonator coordinates for each resonator material
+        res_nodes = {}
+        for i, (y, mat) in enumerate(zip(y_coord_res, mat_res)):
+            closest_node = np.argmin(np.abs(coords - y))
+            if mat in res_nodes:
+                res_nodes[mat] = np.append(res_nodes[mat], closest_node)
+            else:
+                res_nodes[mat] = np.array([closest_node])
+    else: # 2D case
+        # Extend material indices and y coordinates to match the number of unit cells in the x direction
+        mat_res = np.tile(mat_res, sconfig.n_cell_x)
+        y_coord_res = np.tile(y_coord_res, sconfig.n_cell_x)
+        # X coordinates of the resonators
+        x_coord_res = np.tile(sconfig.x0 + (np.repeat(np.arange(sconfig.n_cell_y), len(sconfig.x_res)) + np.tile(sconfig.x_res, sconfig.n_cell_y)) * np.sum(sconfig.cell_width), sconfig.n_cell_x)
+        # Look for closest nodes to the resonator coordinates for each resonator material
+        res_nodes = {}
+        for i, (x, y, mat) in enumerate(zip(x_coord_res, y_coord_res, mat_res)):
+            closest_node = np.argmin(np.linalg.norm(coords - np.array([x, y]), axis=1))
+            if mat in res_nodes:
+                res_nodes[mat] = np.append(res_nodes[mat], closest_node)
+            else:
+                res_nodes[mat] = np.array([closest_node])
+    return res_nodes
+
 #==============================================================================    
 # Mesh class object
 #==============================================================================    
@@ -419,7 +471,7 @@ class Mesh:
     elements: np.ndarray        # Shape (N_elems, N_nodes_elem) - Connectivities matrix
     bnd_elements: np.ndarray    # Shape (N_bnd_elems, N_nodes_elem) - Boundary connectivities matrix
     # Sets
-    nodes_: dict[str, np.ndarray] = field(default_factory=dict)             # Nodes contained in each set
+    nodes_: dict[str | int, np.ndarray] = field(default_factory=dict)       # Nodes contained in each set
     elements_: dict[str | int, np.ndarray] = field(default_factory=dict)    # Elements contained in each set
     bnd_elements_: dict[str, np.ndarray] = field(default_factory=dict)      # Boundary elements contained in each set
     # Streamwise offset
@@ -490,7 +542,10 @@ class Mesh:
         if self.n_dim == 1:
             return self.elements[:, :2]
         elif self.n_dim == 2:
-            return self.elements[:, :4]
+            if self.elements.shape[1] < 4:
+                return self.elements[:, :2] # For line elements in 2D, return the first 2 nodes
+            else:
+                return self.elements[:, :4]
     
     # List of all nodes
     @property
@@ -638,6 +693,10 @@ def generate_solid_mesh(config: SolidConfig) -> Mesh:
             elements, bnd_elements = _get_element_connectivities_Q(nx, ny, quadratic=config.quadratic)
             elements_ = _get_element_sets(config.ny, n_cell_y=config.n_cell_y, nx=config.nx, n_cell_x=config.n_cell_x, cell_materials=config.cell_materials)
     nodes_ = _get_node_sets(coords)
+    # Add resonator nodes if any
+    if config.y_res is not None:
+        res_nodes = _get_res_nodes(coords, config)
+        nodes_.update(res_nodes)
     bnd_elements_ = {}
     for bnd, node_set in nodes_.items():
         bnd_elements_[bnd] = np.where(np.all(np.isin(bnd_elements, node_set), axis=1))[0]

@@ -39,6 +39,7 @@ N_ele = 2 ** np.arange(5, 11)
 
 # Array to store results complex frequency
 k_unst = np.zeros(len(N_ele), dtype=complex)
+residuals = np.zeros(len(N_ele))
 
 # List to store eigenvectors for the most unstable mode (variable size)
 v_unst = []
@@ -72,16 +73,17 @@ for i, n in enumerate(N_ele):
     fslv = StabilitySolver(fprop, fdofs, bcs=fbcs, fluid_matrices=fmat)
 
     # Temporal stability problem
-    k_tp, vec_tp, f_tp = fslv.solve_spatial(w_input, target_wavenumber=1.0, n_modes=16)
+    k_, vec_, res_ = fslv.solve_spatial(w_input, target_wavenumber=1.0, n_modes=16, res=True)
 
     # Find most unstable mode by growth rate (smallest imaginary part)
-    idx_min = np.argmin(np.imag(k_tp))
+    idx_min = np.argmin(np.imag(k_))
 
     # Store results in numpy arrays
-    k_unst[i] = k_tp[idx_min]
+    k_unst[i] = k_[idx_min]
+    residuals[i] = res_[idx_min]
 
     # Retrive velocities
-    v_unst.append(np.array([fmesh.coords[:, 0], vec_tp[fdofs.v_dofs[:, 0], idx_min], vec_tp[fdofs.v_dofs[:, 1], idx_min]], dtype=complex))
+    v_unst.append(np.array([fmesh.coords[:, 0], vec_[fdofs.v_dofs[:, 0], idx_min], vec_[fdofs.v_dofs[:, 1], idx_min]], dtype=complex))
 
     print(f"Most unstable spatial mode: k = {k_unst[i]:.6f} for N = {n}")
 

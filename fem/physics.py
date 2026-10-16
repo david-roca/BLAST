@@ -206,6 +206,28 @@ class PlateProperties:
         return cls(m=m, B=B, **kwargs)
 
 #==============================================================================
+# Resonator properties class
+#==============================================================================
+@dataclass
+class ResonatorProperties:
+    """Class to hold properties for a lumped spring-mass-damper resonator. Governing equation:
+        [m dt^2 + c dt + k] u = f"""
+    m: float  # Mass (kg)
+    k: float  # Spring stiffness (N/m)
+    c: float = 0.0  # Damping coefficient (N*s/m), optional
+    direction: int = 0 # Direction of motion, optional
+
+#==============================================================================
+# Compliance properties class
+#==============================================================================
+@dataclass
+class ComplianceProperties:
+    """Class to hold properties for a lumped compliance boundary condition. Governing equation:
+        [Ci] = ui/fi"""
+    Cx: complex = 0.0  # Compliance in x-direction (m^2*s^2/kg)
+    Cy: complex = 0.0  # Compliance in y-direction (m^2*s^2/kg)
+
+#==============================================================================
 # Fluid properties class
 #==============================================================================
 @dataclass

@@ -2,7 +2,7 @@ from dataclasses import dataclass, field
 from abc import ABC, abstractmethod
 import numpy as np
 from fem.mesh import Mesh
-from fem.physics import SolidProperties, MetamaterialProperties, PlateProperties
+from fem.physics import SolidProperties, MetamaterialProperties, PlateProperties, ComplianceProperties, ResonatorProperties
 
 #======================================================================
 # Base DOF handler class
@@ -31,7 +31,7 @@ class DofHandler(ABC):
         """Return the DOFs for a given node set. This should be implemented in the specific DOF handler for each subclass."""
         pass
 
-    # Total number of DOFs in the system    @property
+    # Total number of DOFs in the system 
     @property
     def n_dofs(self) -> int:
         """Return the total number of DOFs in the system."""
@@ -82,10 +82,14 @@ class DofHandler(ABC):
 @dataclass
 class SolidDofHandler(DofHandler):
     """DOF handler for solid meshes. It assigns DOFs to displacement variables assuming a standard nodal formulation."""
-    materials: dict[int, SolidProperties | MetamaterialProperties | PlateProperties]
+    materials: dict[int, SolidProperties | MetamaterialProperties | PlateProperties | ComplianceProperties] = field(default_factory=dict)
+    resonators: dict[int, ResonatorProperties] | None = None
     # These will be computed automatically
     u_dofs: np.ndarray = field(init=False) # Displacement DOFs (all nodes have them) | For plates DOF 0 is rotation and DOF 1 is displacement
     q_dofs: dict[int, np.ndarray] = field(init=False) # Internal resonators modal amplitudes DOFs
+    r_dofs: dict[int, np.ndarray] | None = None # Lumped resonators DOFs
+    # Total number of DOFs (internal variable)
+    _n_dofs: int = field(init=False) # Total number of DOFs in the system (displacement + internal resonator DOFs + lumped resonator DOFs)
 
     # Compute solid DOFs
     def _compute_element_dofs(self):
@@ -107,6 +111,14 @@ class SolidDofHandler(DofHandler):
                 dofs_node[nodes] += n_res[mat_id] # Add resonator DOFs to the nodes of this material
             else:
                 n_res[mat_id] = 0
+        # Add dofs for lumped resonators
+        if self.resonators is not None:
+            # Loop over node sets in mesh to find integer keys that match the resonators dictionary
+            res_nodes = {}
+            for res_id in self.resonators.keys():
+                if res_id in self.mesh.nodes_:
+                    res_nodes[res_id] = self.mesh.nodes_[res_id]
+                    dofs_node[res_nodes[res_id]] += 1 # Each lumped resonator adds 1 DOF to its corresponding node
         # Find the starting DOF index for every node
         dof_start = np.r_[0, np.cumsum(dofs_node)[:-1]]
         # Assign displacement DOFs (all nodes have them)
@@ -122,7 +134,16 @@ class SolidDofHandler(DofHandler):
                 current_offset[nodes] += n_res[mat_id] # Update the offset for the next material's resonator DOFs
             else:
                 self.q_dofs[mat_id] = np.full((n_nodes, 0), -1, dtype=int) # No resonator DOFs for this material, but we still add an entry in the dictionary for consistency
-        # Element DOFs connectivities
+        # Assign lumped resonator DOFs (ONLY to the nodes of the lumped resonators) 
+        if self.resonators is not None:
+            self.r_dofs = {}
+            for res_id, nodes in res_nodes.items():
+                r_dofs = np.full(n_nodes, -1, dtype=int) # Initialize with -1
+                r_dofs[nodes] = dof_start[nodes] + current_offset[nodes] # Each node of this lumped resonator gets 1 DOF after the displacement DOFs and any other material resonator DOFs that may come before it
+                self.r_dofs[res_id] = r_dofs
+                current_offset[nodes] += 1 # Update the offset for the next lumped resonator's DOFs
+        else:
+            self.r_dofs = None
         max_n_res = max([q.shape[1] for q in self.q_dofs.values()] + [0]) # Get the maximum number of resonator DOFs across all materials (default to 0 if there are no resonator DOFs)
         n_elem = self.mesh.n_elements
         n_dofs_elem = (n_dim + max_n_res) * self.mesh.elements.shape[1]
@@ -136,7 +157,8 @@ class SolidDofHandler(DofHandler):
             n_dofs_elem_mat = (n_dim + n_res_mat) * self.mesh.elements.shape[1] # Number of DOFs per element for this material
             self.element_dofs[elem_idx, :n_dofs_elem_mat] = np.concatenate((self.u_dofs[elem_mat].reshape((n_elem_mat, -1)), \
                                                                             self.q_dofs[mat_id][elem_mat].reshape((n_elem_mat, -1))), axis=1) # Concatenate displacement and resonator DOFs for these elements
-        print(f"Solid DOF handler initialized with {self.n_dofs} total DOFs, including {self.n_dofs_u} displacement DOFs and {self.n_dofs_q} internal resonator DOFs.")
+        self._n_dofs = self.n_dofs_u + self.n_dofs_q + self.n_dofs_r
+        print(f"Solid DOF handler initialized with {self.n_dofs} total DOFs, including {self.n_dofs_u} displacement DOFs, {self.n_dofs_q} internal resonator DOFs and {self.n_dofs_r} lumped resonator DOFs.")
 
     # Number of displacement DOFs
     @property
@@ -147,13 +169,28 @@ class SolidDofHandler(DofHandler):
     # Number of internal resonator DOFs of given material
     def n_dofs_q_(self, mat_id) -> int:
         """Return the total number of internal resonator DOFs for a given material."""
-        return self.q_dofs[mat_id].size
+        return self.q_dofs[mat_id][self.q_dofs[mat_id] != -1].size
     
     # Total number of internal resonator DOFs across all materials
     @property
     def n_dofs_q(self) -> int:
         """Return the total number of internal resonator DOFs across all materials."""
-        return sum([q.size for q in self.q_dofs.values()])
+        return sum([q[q != -1].size for q in self.q_dofs.values()])
+
+    # Total number of lumped resonator DOFs across all resonators
+    @property
+    def n_dofs_r(self) -> int:
+        """Return the total number of lumped resonator DOFs across all resonators."""
+        if self.r_dofs is not None:
+            return sum([r[r != -1].size for r in self.r_dofs.values()])
+        else:
+            return 0
+
+    # Total number of DOFs in the system (displacement + internal resonator DOFs + lumped resonator DOFs)
+    @property
+    def n_dofs(self) -> int:
+        """Return the total number of DOFs in the system (displacement + internal resonator DOFs + lumped resonator DOFs)."""
+        return self._n_dofs
     
     # Number of displacement DOFs per element
     @property

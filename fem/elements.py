@@ -4,7 +4,7 @@ from dataclasses import dataclass, field
 # Jacobian computation
 def get_jacobian(dNl_dn: np.ndarray, w_gauss: np.ndarray, x_elem: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Compute the Jacobian determinant and inverse for a given element geometry."""
-    # Jacobian matrix -> shape: (n_elems, n_ref_dim, n_phys_dim)
+    # Jacobian matrix -> shape: (n_gauss, n_elems, n_ref_dim, n_phys_dim)
     # g = gauss_pt | i = phys_dim | j = ref_dim | e = elem | n = nodes
     J = np.einsum('gjn, eni -> geji', dNl_dn, x_elem)
     if J.shape[2] == J.shape[3]: # Square Jacobian (e.g., 2D elements)
@@ -12,7 +12,13 @@ def get_jacobian(dNl_dn: np.ndarray, w_gauss: np.ndarray, x_elem: np.ndarray) ->
         detJ = np.linalg.det(J) # shape: (n_gauss, n_elems,)
         invJ = np.linalg.inv(J) # shape: (n_gauss, n_elems, n_phys_dim, n_ref_dim)
     else: # Rectangular Jacobian (e.g., 1D elements in 2D/3D space)
-        raise NotImplementedError("Rectangular Jacobian computation is not implemented yet.")
+        if J.shape[2] == 1: # 1D element in 2D/3D space
+            # Compute the norm of the Jacobian vector (length of the element)
+            detJ = np.einsum('geji, geji -> ge', J, J)**0.5 # shape: (n_gauss, n_elems,)
+            # Compute the inverse Jacobian as a unit vector
+            invJ = np.einsum('geji, ge -> geij', J, 1.0 / detJ**2) # shape: (n_gauss, n_elems, n_phys_dim, n_ref_dim)
+        else:
+            raise NotImplementedError("Rectangular Jacobian computation is not implemented yet.")
     # Differential volume
     dV = detJ * w_gauss[:, None]
     return dV, invJ
@@ -65,7 +71,7 @@ class ElementL2:
         """Return the shape function derivatives w.r.t physical coordinates at Gauss points."""
         if invJ is None:
             _, invJ = get_jacobian(self.dNl_dn, self.w_gauss, x_elem)
-        return np.einsum('gjn, geji -> gein', self.dNl_dn, invJ)
+        return np.einsum('gjn, geij -> gein', self.dNl_dn, invJ)
 
 #==============================================================================
 # 3-NODED QUADRATIC ELEMENT
@@ -112,7 +118,7 @@ class ElementL3(ElementL2):
         """Return the shape function derivatives w.r.t physical coordinates at Gauss points."""
         if invJ is None:
             _, invJ = get_jacobian(self.dNl_dn, self.w_gauss, x_elem)
-        return np.einsum('gjn, geji -> gein', self.dNq_dn, invJ)
+        return np.einsum('gjn, geij -> gein', self.dNq_dn, invJ)
     
 #==============================================================================
 # 2-NODED CUBIC HERMITE ELEMENT
@@ -176,7 +182,7 @@ class ElementL2H(ElementL2):
             _, invJ = get_jacobian(self.dNl_dn, self.w_gauss, x_elem)
         if scale_arr is None:
             scale_arr = self.scaling(x_elem)
-        return np.einsum('gjn, en, geji -> gein', self.dNh_dn, scale_arr, invJ)
+        return np.einsum('gjn, en, geij -> gein', self.dNh_dn, scale_arr, invJ)
 
     # Return shape function second derivatives w.r.t physical coordinates (ngauss, nelems, ndim, nnodes)
     def d2N_dx2(self, x_elem: np.ndarray = None, invJ: np.ndarray = None, scale_arr: np.ndarray = None) -> np.ndarray:
@@ -185,7 +191,7 @@ class ElementL2H(ElementL2):
             _, invJ = get_jacobian(self.dNl_dn, self.w_gauss, x_elem)
         if scale_arr is None:
             scale_arr = self.scaling(x_elem)
-        return np.einsum('gjn, en, geji -> gein', self.d2Nh_dn2, scale_arr, invJ ** 2)
+        return np.einsum('gjn, en, geij -> gein', self.d2Nh_dn2, scale_arr, invJ ** 2)
 
 #==============================================================================
 # 4-NODED QUADRILATERAL BILINEAR ELEMENT
@@ -253,7 +259,7 @@ class ElementQ4:
         """Return the shape function derivatives w.r.t physical coordinates at Gauss points."""
         if invJ is None:
             _, invJ = get_jacobian(self.dNl_dn, self.w_gauss, x_elem)
-        return np.einsum('gjn, geji -> gein', self.dNl_dn, invJ)
+        return np.einsum('gjn, geij -> gein', self.dNl_dn, invJ)
     
 #==============================================================================
 # 9-NODED QUADRILATERAL BIQUADRATIC ELEMENT
@@ -328,4 +334,4 @@ class ElementQ9(ElementQ4):
         """Return the shape function derivatives w.r.t physical coordinates at Gauss points."""
         if invJ is None:
             _, invJ = get_jacobian(self.dNl_dn, self.w_gauss, x_elem)
-        return np.einsum('gjn, geji -> gein', self.dNq_dn, invJ)
+        return np.einsum('gjn, geij -> gein', self.dNq_dn, invJ)
